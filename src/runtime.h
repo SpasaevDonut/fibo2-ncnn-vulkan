@@ -3,6 +3,7 @@
 #include "net.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace fibo2 {
@@ -36,6 +37,29 @@ bool resolve_model_paths(const std::string& model_dir,
 bool init_runtime_budget(RuntimeConfig& config);
 
 ncnn::Option make_ncnn_option(const RuntimeConfig& config, bool weights_in_host_memory, bool is_vae = false);
+
+// Scoped per-stage Vulkan blob + staging allocators.
+// Declare BEFORE ncnn::Net so Net/Extractor destructors run first, ensuring all
+// device-local activation and staging slabs are freed immediately on stage exit
+// instead of staying cached forever in VulkanDevice's global allocator pool.
+class ScopedVkAllocators {
+public:
+    explicit ScopedVkAllocators(const RuntimeConfig& config);
+    ~ScopedVkAllocators();
+
+    ScopedVkAllocators(const ScopedVkAllocators&) = delete;
+    ScopedVkAllocators& operator=(const ScopedVkAllocators&) = delete;
+
+    void attach(ncnn::Net& net) const;
+    void clear();
+
+private:
+#if NCNN_VULKAN
+    int gpu_id_ = -1;
+    std::unique_ptr<ncnn::VkBlobAllocator> blob_;
+    std::unique_ptr<ncnn::VkStagingAllocator> staging_;
+#endif
+};
 
 #if NCNN_VULKAN
 uint64_t query_gpu_budget(const RuntimeConfig& config);

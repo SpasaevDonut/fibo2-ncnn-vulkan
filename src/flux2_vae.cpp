@@ -372,8 +372,10 @@ bool flux2_vae_encode_batch(const std::string& vae_safetensors_path,
     }
 
     {
+        ScopedVkAllocators vk_allocs(config);
         ncnn::Net net;
         net.opt = make_ncnn_option(config, config.low_vram > 0, true);
+        vk_allocs.attach(net);
         if (!gb.load_into(net, error)) return false;
 
         out_latents.resize(imgs.size());
@@ -449,8 +451,10 @@ bool flux2_vae_decode_batch(const std::string& vae_safetensors_path,
     }
 
     {
+        ScopedVkAllocators vk_allocs(config);
         ncnn::Net net;
         net.opt = make_ncnn_option(config, config.low_vram > 0, true);
+        vk_allocs.attach(net);
         if (!gb.load_into(net, error)) return false;
 
         out_imgs.resize(latents.size());

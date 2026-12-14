@@ -544,9 +544,11 @@ bool encode_fibo2_conditions(const std::string& te_safetensors_path,
             return false;
         }
 
+        ScopedVkAllocators vk_allocs(config);
         ncnn::Net vnet;
         bool v_host = (config.low_vram > 0);
         vnet.opt = make_ncnn_option(config, v_host);
+        vk_allocs.attach(vnet);
         if (!vgb.load_into(vnet, error))
             return false;
 
@@ -620,8 +622,10 @@ bool encode_fibo2_conditions(const std::string& te_safetensors_path,
     }
 
     {
+        ScopedVkAllocators vk_allocs(config);
         ncnn::Net lnet;
         lnet.opt = make_ncnn_option(config, te_host);
+        vk_allocs.attach(lnet);
         if (!lgb.load_into(lnet, error))
             return false;
         st.advise_dontneed_all();

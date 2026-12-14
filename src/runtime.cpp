@@ -139,19 +139,81 @@ bool init_runtime_budget(RuntimeConfig& config) {
         if (ncnn::get_gpu_count() == 0) return false;
         if (config.gpu_id < 0 || config.gpu_id >= ncnn::get_gpu_count())
             config.gpu_id = ncnn::get_default_gpu_index();
-        config.gpu_memory_budget = (uint64_t)ncnn::get_gpu_device(config.gpu_id)->get_heap_budget() * 1024ull * 1024ull;
     }
 #endif
     return true;
 }
 
+ScopedVkAllocators::ScopedVkAllocators(const RuntimeConfig& config) {
+#if NCNN_VULKAN
+    if (config.use_vulkan && ncnn::get_gpu_count() > 0) {
+        gpu_id_ = (config.gpu_id >= 0 && config.gpu_id < ncnn::get_gpu_count())
+            ? config.gpu_id : ncnn::get_default_gpu_index();
+        const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(gpu_id_);
+        if (vkdev) {
+            blob_.reset(new ncnn::VkBlobAllocator(vkdev));
+            staging_.reset(new ncnn::VkStagingAllocator(vkdev));
+        }
+    }
+#else
+    (void)config;
+#endif
+}
+
+ScopedVkAllocators::~ScopedVkAllocators() = default;
+
+void ScopedVkAllocators::attach(ncnn::Net& net) const {
+#if NCNN_VULKAN
+    if (blob_ && staging_ && gpu_id_ >= 0) {
+        net.set_vulkan_device(gpu_id_);
+        net.opt.blob_vkallocator = blob_.get();
+        net.opt.workspace_vkallocator = blob_.get();
+        net.opt.staging_vkallocator = staging_.get();
+    }
+#else
+    (void)net;
+#endif
+}
+
+void ScopedVkAllocators::clear() {
+#if NCNN_VULKAN
+    if (blob_) blob_->clear();
+    if (staging_) staging_->clear();
+#endif
+}
+
 #if NCNN_VULKAN
 uint64_t query_gpu_budget(const RuntimeConfig& config) {
     if (config.gpu_memory_budget != UINT64_MAX) return config.gpu_memory_budget;
-    if (ncnn::get_gpu_count() == 0) return 0;
+    if (!config.use_vulkan || ncnn::get_gpu_count() == 0) return 0;
     int dev = (config.gpu_id >= 0 && config.gpu_id < ncnn::get_gpu_count())
         ? config.gpu_id : ncnn::get_default_gpu_index();
-    return (uint64_t)ncnn::get_gpu_device(dev)->get_heap_budget() * 1024ull * 1024ull;
+    const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(dev);
+    if (!vkdev) return 0;
+
+    if (vkdev->info.support_VK_EXT_memory_budget() && ncnn::vkGetPhysicalDeviceMemoryProperties2KHR) {
+        const VkPhysicalDeviceMemoryProperties& props = vkdev->info.physicalDeviceMemoryProperties();
+        uint32_t heap_idx = 0;
+        VkDeviceSize max_sz = 0;
+        for (uint32_t i = 0; i < props.memoryHeapCount; i++) {
+            if ((props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                props.memoryHeaps[i].size > max_sz) {
+                max_sz = props.memoryHeaps[i].size;
+                heap_idx = i;
+            }
+        }
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_props{};
+        budget_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryProperties2KHR mem_props{};
+        mem_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2_KHR;
+        mem_props.pNext = &budget_props;
+        ncnn::vkGetPhysicalDeviceMemoryProperties2KHR(vkdev->info.physicalDevice(), &mem_props);
+        const uint64_t budget = budget_props.heapBudget[heap_idx];
+        const uint64_t usage = budget_props.heapUsage[heap_idx];
+        return (budget > usage) ? (budget - usage) : 0ull;
+    }
+
+    return (uint64_t)vkdev->get_heap_budget() * 1024ull * 1024ull;
 }
 
 bool has_separate_host_heap(int gpu_id) {

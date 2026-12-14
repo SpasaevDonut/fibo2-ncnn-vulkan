@@ -571,12 +571,10 @@ bool Fibo2DiT::precompute_conds(const std::string& dit_path,
             if (error) *error = "Fibo2DiT: failed to build Perceiver graph";
             return false;
         }
+        ScopedVkAllocators vk_allocs(cfg);
         ncnn::Net net;
         net.opt = make_ncnn_option(cfg, perc_host);
-#if NCNN_VULKAN
-        if (cfg.use_vulkan && cfg.gpu_id >= 0 && ncnn::get_gpu_count() > 0)
-            net.set_vulkan_device(cfg.gpu_id);
-#endif
+        vk_allocs.attach(net);
         if (!gb.load_into(net, error))
             return false;
 
@@ -606,12 +604,10 @@ bool Fibo2DiT::precompute_conds(const std::string& dit_path,
             if (error) *error = "Fibo2DiT: failed to build cross-attn KV projection graph";
             return false;
         }
+        ScopedVkAllocators vk_allocs(cfg);
         ncnn::Net net;
         net.opt = make_ncnn_option(cfg, kv_host);
-#if NCNN_VULKAN
-        if (cfg.use_vulkan && cfg.gpu_id >= 0 && ncnn::get_gpu_count() > 0)
-            net.set_vulkan_device(cfg.gpu_id);
-#endif
+        vk_allocs.attach(net);
         if (!gb.load_into(net, error))
             return false;
 
@@ -675,8 +671,8 @@ bool Fibo2DiT::load(const std::string& dit_path, const RuntimeConfig& cfg, int m
         shared_blob_vkalloc_.reset(new ncnn::VkBlobAllocator(vkdev_));
         handoff_vkalloc_.reset(new ncnn::VkBlobAllocator(vkdev_));
         shared_staging_vkalloc_.reset(new ncnn::VkStagingAllocator(vkdev_));
-        // Query live VRAM heap budget right now (after TE & Perceiver have been unloaded!)
-        budget_mb = (double)vkdev_->get_heap_budget();
+        // Query live free VRAM budget right now (after TE & Perceiver have been unloaded!)
+        budget_mb = (double)query_gpu_budget(cfg) / (1024.0 * 1024.0);
     }
 #endif
 
@@ -1379,6 +1375,10 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
             return false;
         }
     }
+#if NCNN_VULKAN
+    if (shared_blob_vkalloc_)
+        shared_blob_vkalloc_->clear();
+#endif
 
     // 7. Unpack (w=128, h=H*W) -> (w=W, h=H, c=128)
     out_velocity.create(W, H, kInChannels);
