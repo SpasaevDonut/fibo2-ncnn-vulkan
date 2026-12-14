@@ -24,6 +24,9 @@
 - **Поддержка нескольких LoRA одновременно (`--lora` и мульти-дропдаун в UI)**:
   - Автоматически распознаёт любые совместимые Fibo 2.0 LoRA из папки `loras/` (Diffusers PEFT `transformer.*`, ComfyUI `diffusion_model.*`, Kohya/LyCORIS, раздельные `to_q/to_k/to_v`/`to_out.0`/`w1`/`w3` и объединённые `qkv`/`to_kv`/`w13`).
   - Точная низкоранговая ветка в BF16/FP32 поверх INT8-ConvRot весов без потерь на повторное квантование (включая `Perceiver`, `cross_attention`, `noise_refiner` и все 44 блока).
+- **Prompt Enhancement (встроенная авторегрессионка Qwen3-VL и внешний `llama.cpp`)**:
+  - **Встроенный авторегрессионный `Qwen3-VL-4B`** прямо на уже скачанном `--te` чекпоинте с нативным Vulkan `SDPA` KV-cache в ncnn — без дополнительных моделей, с полным Vision-анализом референсов в Edit-режиме; разворачивает короткий промпт в валидный **VGL JSON** Fibo 2.0 или подробный текст.
+  - **Вызов внешнего бинаря `llama.cpp`** (`--llama-bin`, `--llama-model`, опциональный `--llama-mmproj` + `--llama-args`) с любой GGUF-моделью (`FIBO-VLM-prompt-to-JSON`, `Qwen3-VL`, `Gemma 3` и др.) через `llama-cli` / `llama-mtmd-cli` / `llama-completion`, настраивается и флагами CLI, и прямо в Studio UI (`✦ Enhance`, хоткей `X` / `Ctrl+Shift+E`).
 - **Встроенный Studio Web UI (`--ui`)**:
   - Один самодостаточный бинарь (встроенный HTTP+SSE сервер без внешних зависимостей).
   - Режимы Generate и Edit, drag-and-drop и вставка референсов из буфера обмена (`Ctrl+V`), интерактивный сплит-компаратор «До / После» (`Space`) и быстрый просмотр оригинала (удержание `B`), отправка результата обратно в Edit (`S`), галерея истории с сохранением метаданных и удобные кейбинды.
@@ -114,6 +117,25 @@ curl -L https://huggingface.co/ming0531/ForceEdit-Fibo-2.0-edit-turbo/resolve/ma
   -s 1024,768 -o composite.png
 ```
 
+### Улучшение промпта (VGL JSON / Rich Text)
+
+```bash
+# Встроенный авторегрессионный Qwen3-VL-4B (на уже скачанных --te весах, без доп. моделей)
+./build/fibo2-ncnn-vulkan --enhance builtin -p "cyberpunk cat eating ramen in rainy Tokyo" -o cat.png
+
+# Vision-анализ референса для Edit (видит картинку, выдаёт Edit VGL JSON)
+./build/fibo2-ncnn-vulkan -i cat.png --enhance builtin --enhance-only -p "add a red knitted scarf"
+
+# Внешний бинарь llama.cpp с любой GGUF (+ опциональный --llama-mmproj для vision в Edit)
+./build/fibo2-ncnn-vulkan \
+  --enhance llama \
+  --llama-bin /path/to/llama-mtmd-cli \
+  --llama-model /path/to/FIBO-VLM-prompt-to-JSON.gguf \
+  --llama-mmproj /path/to/mmproj.gguf \
+  --llama-args "-ngl 99 -c 4096" \
+  -p "a cozy mountain cabin at dusk" -o cabin.png
+```
+
 ### Основные флаги CLI
 
 | Флаг | Описание |
@@ -130,6 +152,15 @@ curl -L https://huggingface.co/ming0531/ForceEdit-Fibo-2.0-edit-turbo/resolve/ma
 | `--shift FLOAT` | Shift для `ModelSamplingFlux` (по умолчанию `1.15`) |
 | `--scheduler NAME` | `simple` (по умолчанию) или `flux2` |
 | `--no-kv-cache` | Отключить кэширование KV референсов в Edit (полный прогон всех токенов) |
+| `--enhance [BACKEND]` | Улучшить промпт перед генерацией (`auto`, `builtin` или `llama`) |
+| `--enhance-only` | Только улучшить промпт, вывести результат в stdout и выйти |
+| `--enhance-mode MODE` | `vgl` (Fibo 2.0 VGL JSON, по умолчанию) или `text` (подробный текст) |
+| `--enhance-tokens N` | Максимум токенов генерации промпта (по умолчанию `768`) |
+| `--enhance-temp F` | Температура сэмплирования (по умолчанию `0.6`; `0` = greedy) |
+| `--llama-bin PATH` | Путь к бинарю `llama.cpp` (`llama-cli`, `llama-mtmd-cli`, `llama-completion`) |
+| `--llama-model PATH` | Путь к `.gguf` модели для `llama.cpp` |
+| `--llama-mmproj PATH` | Опциональный `.gguf` vision-проектор для `llama.cpp` в Edit-режиме |
+| `--llama-args STR` | Дополнительные флаги для `llama.cpp` (например `"-ngl 99 -c 4096"`) |
 | `-m, --model-dir DIR` | Папка с весами |
 | `--lora FILE[:STRENGTH]` | Подключить LoRA с весом (по умолчанию `1.0`, можно повторять) |
 | `--lora-dir DIR` | Папка с LoRA (по умолчанию `<model-dir>/loras`) |
@@ -160,6 +191,7 @@ curl -L https://huggingface.co/ming0531/ForceEdit-Fibo-2.0-edit-turbo/resolve/ma
 | `1` – `6` | Пресеты пропорций (`Auto`, `1:1`, `16:9`, `9:16`, `4:3`, `3:2`) |
 | `R` / `L` | Случайный сид / заблокировать сид |
 | `J` | Вставить шаблон / отформатировать Fibo 2.0 VGL JSON |
+| `X` / `Ctrl+Shift+E` | Улучшить промпт в VGL JSON или текст (встроенный Qwen3-VL или `llama.cpp`) |
 | `A` | Открыть дропдаун мульти-выбора LoRA |
 | `U` / `C` / `D` | Подставить параметры с фото / скопировать сид / скачать PNG |
 | `←` / `→` | Навигация по галерее истории |

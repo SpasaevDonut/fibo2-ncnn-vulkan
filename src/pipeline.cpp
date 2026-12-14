@@ -324,4 +324,27 @@ bool Fibo2Pipeline::generate(const GenerateParams& params,
     return true;
 }
 
+bool Fibo2Pipeline::enhance_prompt(const EnhanceConfig& ecfg,
+                                   const std::string& prompt,
+                                   const std::vector<RgbImage>& input_images,
+                                   EnhanceResult& out,
+                                   const std::function<void(const std::string&, float)>& progress_cb,
+                                   const std::atomic<bool>* cancel_flag,
+                                   std::string* error) const {
+    const Qwen3VLTokenizer* tok = nullptr;
+    if (ecfg.backend == EnhanceBackend::Builtin ||
+        (ecfg.backend == EnhanceBackend::Auto && ecfg.llama_model.empty())) {
+        std::lock_guard<std::mutex> lk(tok_mu_);
+        if (!tokenizer_) {
+            std::unique_ptr<Qwen3VLTokenizer> t(new Qwen3VLTokenizer());
+            if (!t->load(paths_.tokenizer_vocab, paths_.tokenizer_merges, error))
+                return false;
+            tokenizer_ = std::move(t);
+        }
+        tok = tokenizer_.get();
+    }
+    return enhance_fibo2_prompt(paths_, cfg_, ecfg, prompt, input_images, out, tok,
+                                progress_cb, cancel_flag, error);
+}
+
 } // namespace fibo2

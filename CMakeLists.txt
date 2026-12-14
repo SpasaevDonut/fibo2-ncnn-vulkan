@@ -109,6 +109,7 @@ add_library(fibo2_core STATIC
     src/tokenizer.cpp
     src/fibo2_prompt.cpp
     src/qwen3vl.cpp
+    src/prompt_enhancer.cpp
     src/flux2_vae.cpp
     src/lora.cpp
     src/scheduler.cpp

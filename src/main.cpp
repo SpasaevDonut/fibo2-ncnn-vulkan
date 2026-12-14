@@ -25,6 +25,16 @@ void print_usage(const char* prog) {
             "  -n, --negative TEXT      Negative prompt (used when CFG > 1.0; empty => official Fibo 2.0 null caption)\n"
             "  -i, --input IMAGE        Reference image for editing (repeatable up to 16 images)\n"
             "  -o, --output PATH        Output image path (.png/.jpg/.webp, default: output.png)\n\n"
+            "Prompt Enhancement (Built-in Qwen3-VL autoregressive OR external llama.cpp):\n"
+            "      --enhance [BACKEND]  Enhance prompt before generation: auto (default), builtin, or llama\n"
+            "      --enhance-only       Only run prompt enhancement, print result to stdout, and exit\n"
+            "      --enhance-mode MODE  vgl (Fibo 2.0 VGL JSON, default) or text (rich natural language)\n"
+            "      --enhance-tokens N   Max tokens for enhancement (default: 768)\n"
+            "      --enhance-temp F     Sampling temperature for enhancement (default: 0.6; 0=greedy)\n"
+            "      --llama-bin PATH     Path to llama.cpp binary (llama-cli / llama-mtmd-cli / llama-completion)\n"
+            "      --llama-model PATH   Path to .gguf model for llama.cpp prompt enhancement\n"
+            "      --llama-mmproj PATH  Optional .gguf vision mmproj for llama.cpp in Edit mode\n"
+            "      --llama-args STR     Extra flags forwarded to llama.cpp (e.g. \"-ngl 99 -c 4096\")\n\n"
             "Sampling:\n"
             "  -s, --size W,H           Output width,height (default: 0,0 = 1024,1024 for T2I, trained size for Edit)\n"
             "  -l, --steps N            Sampling steps (default: 4 for turbo, 50 for dev)\n"
@@ -84,6 +94,9 @@ int main(int argc, char** argv) {
     params.random_seed = true;
     fibo2::RuntimeConfig rcfg;
     fibo2::UiServerConfig ucfg;
+    fibo2::EnhanceConfig ecfg;
+    bool do_enhance = false;
+    bool enhance_only = false;
     bool ui_mode = false;
     bool verbose = true;
 
@@ -134,6 +147,28 @@ int main(int argc, char** argv) {
             params.scheduler = fibo2::parse_scheduler_type(need(arg.c_str()));
         } else if (arg == "--no-kv-cache") {
             params.use_ref_kv_cache = false;
+        } else if (arg == "--enhance") {
+            do_enhance = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                ecfg.backend = fibo2::parse_enhance_backend(argv[++i]);
+            }
+        } else if (arg == "--enhance-only") {
+            do_enhance = true;
+            enhance_only = true;
+        } else if (arg == "--enhance-mode") {
+            ecfg.mode = fibo2::parse_enhance_mode(need(arg.c_str()));
+        } else if (arg == "--enhance-tokens") {
+            ecfg.max_tokens = std::max(64, std::atoi(need(arg.c_str()).c_str()));
+        } else if (arg == "--enhance-temp") {
+            ecfg.temperature = std::max(0.0f, (float)std::atof(need(arg.c_str()).c_str()));
+        } else if (arg == "--llama-bin") {
+            ecfg.llama_bin = need(arg.c_str());
+        } else if (arg == "--llama-model") {
+            ecfg.llama_model = need(arg.c_str());
+        } else if (arg == "--llama-mmproj") {
+            ecfg.llama_mmproj = need(arg.c_str());
+        } else if (arg == "--llama-args") {
+            ecfg.llama_args = need(arg.c_str());
         } else if (arg == "-m" || arg == "--model-dir") {
             model_dir = need(arg.c_str());
         } else if (arg == "--dit") {
@@ -197,6 +232,7 @@ int main(int argc, char** argv) {
             exit_code = 1;
         } else if (ui_mode) {
             if (!lora_dir_override.empty()) paths.lora_dir = lora_dir_override;
+            ucfg.default_enhance = ecfg;
             if (!exe_dir.empty()) {
                 std::filesystem::path ui_cand = std::filesystem::path(exe_dir) / ".." / "ui";
                 if (std::filesystem::is_regular_file(ui_cand / "index.html"))
@@ -229,6 +265,38 @@ int main(int argc, char** argv) {
                 }
 
                 fibo2::Fibo2Pipeline pipeline(paths, rcfg);
+
+                if (do_enhance) {
+                    fibo2::EnhanceResult eres;
+                    if (!params.random_seed && ecfg.seed == 0)
+                        ecfg.seed = params.seed;
+                    auto ecb = [&](const std::string& msg, float frac) {
+                        if (!verbose) return;
+                        fprintf(stderr, "\r[%3.0f%%] %-60s", frac * 100.0f, msg.c_str());
+                        fflush(stderr);
+                    };
+                    if (!pipeline.enhance_prompt(ecfg, params.prompt, params.input_images, eres, ecb, nullptr, &err)) {
+                        if (verbose) fprintf(stderr, "\n");
+                        fprintf(stderr, "Prompt enhancement failed: %s\n", err.c_str());
+                        exit_code = 1;
+                        ok = false;
+                    } else {
+                        if (verbose) {
+                            fprintf(stderr, "\nEnhanced prompt via %s (%d tokens, %.2fs)\n",
+                                    eres.backend_used.c_str(), eres.generated_tokens, eres.elapsed_ms / 1000.0);
+                        }
+                        params.prompt = eres.enhanced_prompt;
+                        if (enhance_only) {
+                            fprintf(stdout, "%s\n", params.prompt.c_str());
+                            fflush(stdout);
+                            ok = false; // skip image generation, exit_code remains 0
+                        } else if (verbose) {
+                            fprintf(stderr, "--- Enhanced Prompt ---\n%s\n-----------------------\n", params.prompt.c_str());
+                        }
+                    }
+                }
+
+                if (ok) {
                 fibo2::GenerateResult res;
                 std::string last_stage;
                 auto prog_cb = [&](const fibo2::ProgressEvent& ev) {
@@ -270,6 +338,7 @@ int main(int argc, char** argv) {
                                 res.timings.total_ms / 1000.0);
                     }
                 }
+                } // if (ok)
             } else {
                 exit_code = 1;
             }

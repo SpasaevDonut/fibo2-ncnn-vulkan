@@ -24,6 +24,9 @@ Loads standard `.safetensors` checkpoints directly with zero Python, PyTorch, or
 - **Multi-LoRA Support (`--lora` & Multi-Select UI Dropdown)**:
   - Auto-discovers any compatible Fibo 2.0 LoRAs in `loras/` (Diffusers PEFT `transformer.*`, ComfyUI `diffusion_model.*`, Kohya/LyCORIS, split `to_q/to_k/to_v`/`to_out.0`/`w1`/`w3` and fused `qkv`/`to_kv`/`w13`).
   - Exact BF16/FP32 low-rank parallel branch over INT8-ConvRot weights with zero requantization loss (covers `Perceiver`, `cross_attention`, `noise_refiner`, and all 44 DiT blocks).
+- **Prompt Enhancement (Built-in Qwen3-VL Autoregressive & External `llama.cpp`)**:
+  - **Built-in autoregressive `Qwen3-VL-4B`** running directly on the already-present `--te` checkpoint using ncnn's native Vulkan `SDPA` KV-cache — zero extra downloads, full Vision understanding of reference images in Edit mode, expanding short prompts into valid Fibo 2.0 **VGL JSON** blueprints or rich text.
+  - **External `llama.cpp` runner** (`--llama-bin`, `--llama-model`, optional `--llama-mmproj` + `--llama-args`) supporting any GGUF model (`FIBO-VLM-prompt-to-JSON`, `Qwen3-VL`, `Gemma 3`, etc.) via `llama-cli` / `llama-mtmd-cli` / `llama-completion`, configurable both via CLI and directly inside Studio UI (`✦ Enhance`, hotkey `X` / `Ctrl+Shift+E`).
 - **Embedded Studio Web UI (`--ui`)**:
   - Single self-contained binary (embedded HTTP + SSE server, zero runtime dependencies).
   - Generate & Edit modes, drag-and-drop and clipboard paste (`Ctrl+V`) for reference images, interactive Before/After split comparator (`Space`), hold-to-peek original (`B`), send output straight back to Edit (`S`), searchable multi-LoRA dropdown with per-adapter strength sliders (`A`), gallery history with metadata restore (`U`), and full keyboard shortcuts.
@@ -114,6 +117,25 @@ Structured VGL JSON prompt (inline or via `@prompt.json`):
   -s 1024,768 -o composite.png
 ```
 
+### Prompt Enhancement (VGL JSON / Rich Text)
+
+```bash
+# Built-in autoregressive Qwen3-VL-4B (uses your existing --te weights, no extra download)
+./build/fibo2-ncnn-vulkan --enhance builtin -p "cyberpunk cat eating ramen in rainy Tokyo" -o cat.png
+
+# Vision-aware Edit enhancement (sees the input image, outputs Edit VGL JSON)
+./build/fibo2-ncnn-vulkan -i cat.png --enhance builtin --enhance-only -p "add a red knitted scarf"
+
+# External llama.cpp binary with any GGUF (+ optional --llama-mmproj for vision in Edit mode)
+./build/fibo2-ncnn-vulkan \
+  --enhance llama \
+  --llama-bin /path/to/llama-mtmd-cli \
+  --llama-model /path/to/FIBO-VLM-prompt-to-JSON.gguf \
+  --llama-mmproj /path/to/mmproj.gguf \
+  --llama-args "-ngl 99 -c 4096" \
+  -p "a cozy mountain cabin at dusk" -o cabin.png
+```
+
 ### CLI Options
 
 | Flag | Description |
@@ -130,6 +152,15 @@ Structured VGL JSON prompt (inline or via `@prompt.json`):
 | `--shift FLOAT` | `ModelSamplingFlux` shift (default: `1.15`) |
 | `--scheduler NAME` | `simple` (default) or `flux2` |
 | `--no-kv-cache` | Disable Reference-Image KV Caching in Edit mode (full token pass on every step) |
+| `--enhance [BACKEND]` | Enhance prompt before generation (`auto`, `builtin`, or `llama`) |
+| `--enhance-only` | Run prompt enhancement only, print result to stdout, and exit |
+| `--enhance-mode MODE` | `vgl` (Fibo 2.0 VGL JSON, default) or `text` (rich natural language) |
+| `--enhance-tokens N` | Max generated tokens for enhancement (default: `768`) |
+| `--enhance-temp F` | Sampling temperature for enhancement (default: `0.6`; `0` = greedy) |
+| `--llama-bin PATH` | Path to `llama.cpp` binary (`llama-cli`, `llama-mtmd-cli`, `llama-completion`) |
+| `--llama-model PATH` | Path to `.gguf` model for `llama.cpp` prompt enhancement |
+| `--llama-mmproj PATH` | Optional `.gguf` vision projector for `llama.cpp` in Edit mode |
+| `--llama-args STR` | Extra CLI arguments forwarded to `llama.cpp` (e.g. `"-ngl 99 -c 4096"`) |
 | `-m, --model-dir DIR` | Model root directory |
 | `--lora FILE[:STRENGTH]` | Apply LoRA adapter with optional strength (default `1.0`, repeatable) |
 | `--lora-dir DIR` | Override LoRA directory (default: `<model-dir>/loras`) |
@@ -160,6 +191,7 @@ Open `http://127.0.0.1:7860` in your browser.
 | `1` – `6` | Aspect ratio presets (`Auto`, `1:1`, `16:9`, `9:16`, `4:3`, `3:2`) |
 | `R` / `L` | Randomize seed / lock seed |
 | `J` | Insert / format Fibo 2.0 VGL JSON template |
+| `X` / `Ctrl+Shift+E` | Enhance prompt into VGL JSON or rich text (Built-in Qwen3-VL or `llama.cpp`) |
 | `A` | Toggle multi-select LoRA dropdown |
 | `U` / `C` / `D` | Reuse parameters from history / copy seed / download PNG |
 | `←` / `→` | Navigate gallery history |

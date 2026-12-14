@@ -1,6 +1,7 @@
 #include "qwen3vl.h"
 #include "custom_layers.h"
 #include "graph_builder.h"
+#include "tokenizer.h"
 
 #if NCNN_VULKAN
 #include "gpu.h"
@@ -13,6 +14,8 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
+#include <random>
 
 namespace fibo2 {
 namespace {
@@ -38,6 +41,7 @@ constexpr int kLlmHeads = 32;
 constexpr int kLlmKvHeads = 8;
 constexpr int kLlmHeadDim = 128;
 constexpr int kLlmRunLayers = 35; // max tap is 35 (before layer 35 = output of layer 34)
+constexpr int kLlmTotalLayers = 36; // full Qwen3-VL-4B-Instruct depth for autoregressive generation
 constexpr float kLlmEps = 1e-6f;
 constexpr double kLlmRopeTheta = 5000000.0;
 
@@ -330,7 +334,8 @@ bool lookup_embeddings(const SafetensorsFile& st, const std::vector<int>& ids,
 
 void build_llm_mrope_and_mask(const std::vector<int>& ids,
                               const std::vector<PreparedEditImage>& edit_images,
-                              ncnn::Mat& cos_mat, ncnn::Mat& sin_mat, ncnn::Mat& mask_mat) {
+                              ncnn::Mat& cos_mat, ncnn::Mat& sin_mat, ncnn::Mat& mask_mat,
+                              int* out_next_pos = nullptr) {
     const int seq = (int)ids.size();
     std::vector<int> pos0(seq, 0), pos1(seq, 0), pos2(seq, 0);
 
@@ -362,6 +367,7 @@ void build_llm_mrope_and_mask(const std::vector<int>& ids,
             img_idx++;
         }
     }
+    if (out_next_pos) *out_next_pos = cur;
 
     cos_mat.create(kLlmHeadDim / 2, seq);
     sin_mat.create(kLlmHeadDim / 2, seq);
@@ -669,6 +675,723 @@ bool encode_fibo2_conditions(const std::string& te_safetensors_path,
     }
 
     if (text_ms) *text_ms = ms_since(t1);
+    return true;
+}
+
+namespace {
+
+bool build_llm_gen_graph(const SafetensorsFile& st, GraphBuilder& gb) {
+    gb.add_input("in_embeds"); // (w=2560, h=cur_seq)
+    gb.add_input("in_cos");    // (w=64,   h=cur_seq)
+    gb.add_input("in_sin");    // (w=64,   h=cur_seq)
+    gb.add_input("in_mask");   // (w=dst_seq, h=cur_seq)
+    gb.add_input("in_deep0");  // (w=2560, h=cur_seq)
+    gb.add_input("in_deep1");  // (w=2560, h=cur_seq)
+    gb.add_input("in_deep2");  // (w=2560, h=cur_seq)
+    for (int i = 0; i < kLlmTotalLayers; i++) {
+        const std::string si = std::to_string(i);
+        gb.add_input("past_k_" + si);
+        gb.add_input("past_v_" + si);
+    }
+
+    std::string x = "in_embeds";
+    for (int i = 0; i < kLlmTotalLayers; i++) {
+        const std::string si = std::to_string(i);
+        const std::string p = "model.language_model.layers." + si;
+
+        std::string n1 = gb.next_blob("ln1");
+        if (!gb.add_rmsnorm(x, n1, p + ".input_layernorm.weight", st, kLlmHidden, kLlmEps))
+            return false;
+
+        std::string q2 = gb.next_blob("q"), k2 = gb.next_blob("k"), v2 = gb.next_blob("v");
+        if (!gb.add_linear(n1, q2, p + ".self_attn.q_proj", st, false)) return false;
+        if (!gb.add_linear(n1, k2, p + ".self_attn.k_proj", st, false)) return false;
+        if (!gb.add_linear(n1, v2, p + ".self_attn.v_proj", st, false)) return false;
+
+        std::string q3 = gb.next_blob("q3"), k3 = gb.next_blob("k3"), v3 = gb.next_blob("v3");
+        gb.add_reshape_3d(q2, q3, kLlmHeadDim, kLlmHeads, -1);
+        gb.add_reshape_3d(k2, k3, kLlmHeadDim, kLlmKvHeads, -1);
+        gb.add_reshape_3d(v2, v3, kLlmHeadDim, kLlmKvHeads, -1);
+
+        std::string qp = gb.next_blob("qp"), kp = gb.next_blob("kp"), vp = gb.next_blob("vp");
+        gb.add_permute(q3, qp, 2); // (128, S, 32)
+        gb.add_permute(k3, kp, 2); // (128, S, 8)
+        gb.add_permute(v3, vp, 2); // (128, S, 8)
+
+        std::string qn = gb.next_blob("qn"), kn = gb.next_blob("kn");
+        if (!gb.add_rmsnorm(qp, qn, p + ".self_attn.q_norm.weight", st, kLlmHeadDim, kLlmEps)) return false;
+        if (!gb.add_rmsnorm(kp, kn, p + ".self_attn.k_norm.weight", st, kLlmHeadDim, kLlmEps)) return false;
+
+        std::string qr = gb.next_blob("qr"), kr = gb.next_blob("kr");
+        gb.add_rotary(qn, "in_cos", "in_sin", qr, false);
+        gb.add_rotary(kn, "in_cos", "in_sin", kr, false);
+
+        std::string attn3 = gb.next_blob("a3");
+        gb.add_sdpa_kvcache(qr, kr, vp, "in_mask",
+                            "past_k_" + si, "past_v_" + si,
+                            attn3, "out_k_" + si, "out_v_" + si, 0.f);
+
+        std::string attnp = gb.next_blob("ap");
+        gb.add_permute(attn3, attnp, 2);
+        std::string attn2 = gb.next_blob("a2");
+        gb.add_reshape_2d(attnp, attn2, kLlmHeads * kLlmHeadDim, -1);
+
+        std::string o = gb.next_blob("o");
+        if (!gb.add_linear(attn2, o, p + ".self_attn.o_proj", st, false)) return false;
+
+        std::string h1 = gb.next_blob("h1");
+        gb.add_binaryop(x, o, h1, 0);
+
+        std::string n2 = gb.next_blob("ln2");
+        if (!gb.add_rmsnorm(h1, n2, p + ".post_attention_layernorm.weight", st, kLlmHidden, kLlmEps))
+            return false;
+
+        std::string gate = gb.next_blob("gate"), up = gb.next_blob("up");
+        if (!gb.add_linear(n2, gate, p + ".mlp.gate_proj", st, false)) return false;
+        if (!gb.add_linear(n2, up, p + ".mlp.up_proj", st, false)) return false;
+
+        std::string sg = gb.next_blob("sg");
+        gb.add_swish(gate, sg);
+        std::string mul = gb.next_blob("mul");
+        gb.add_binaryop(sg, up, mul, 2);
+
+        std::string down = gb.next_blob("down");
+        if (!gb.add_linear(mul, down, p + ".mlp.down_proj", st, false)) return false;
+
+        x = gb.next_blob("h2");
+        gb.add_binaryop(h1, down, x, 0);
+
+        if (i < 3) {
+            std::string xd = gb.next_blob("hd");
+            gb.add_binaryop(x, "in_deep" + std::to_string(i), xd, 0);
+            x = xd;
+        }
+    }
+
+    return gb.add_rmsnorm(x, "out_hidden", "model.language_model.norm.weight", st, kLlmHidden, kLlmEps);
+}
+
+bool build_lm_head_graph(const SafetensorsFile& st, GraphBuilder& gb) {
+    gb.add_input("in_h"); // (w=2560, h=1)
+    const std::string prefix = st.find("lm_head.weight") ? "lm_head" : "model.language_model.embed_tokens";
+    return gb.add_linear("in_h", "out_logits", prefix, st, false, 1);
+}
+
+int sample_next_token(const float* logits, int vocab,
+                      const std::vector<int>& recent_ids,
+                      const Qwen3VLGenParams& gp,
+                      std::mt19937_64& rng) {
+    // Fast O(V) top-k selection without allocating/sorting a 152K index array every token
+    auto get_score = [&](int id) -> float { return logits[id]; };
+    std::vector<std::pair<float, int>> top;
+    const bool greedy = (gp.temperature <= 1e-4f);
+    const int k = greedy ? 1 : ((gp.top_k > 0 && gp.top_k < vocab) ? gp.top_k : std::min(vocab, 64));
+
+    // Apply repetition penalty in a tiny temporary patch map for recent tokens only
+    std::vector<int> pen_ids;
+    std::vector<float> pen_vals;
+    if (gp.repetition_penalty > 1.001f && !recent_ids.empty()) {
+        const size_t start = recent_ids.size() > 128 ? recent_ids.size() - 128 : 0;
+        pen_ids.reserve(recent_ids.size() - start);
+        for (size_t i = start; i < recent_ids.size(); i++) {
+            int id = recent_ids[i];
+            if (id >= 0 && id < vocab &&
+                std::find(pen_ids.begin(), pen_ids.end(), id) == pen_ids.end()) {
+                pen_ids.push_back(id);
+                float v = logits[id];
+                pen_vals.push_back(v > 0.f ? (v / gp.repetition_penalty) : (v * gp.repetition_penalty));
+            }
+        }
+    }
+
+    if (greedy) {
+        int best_id = 0;
+        float best_v = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < vocab; i++) {
+            float v = get_score(i);
+            if (v > best_v) { best_v = v; best_id = i; }
+        }
+        // Re-check penalized ids in case best_id was penalized
+        if (!pen_ids.empty()) {
+            best_v = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < vocab; i++) {
+                float v = logits[i];
+                for (size_t j = 0; j < pen_ids.size(); j++) {
+                    if (pen_ids[j] == i) { v = pen_vals[j]; break; }
+                }
+                if (v > best_v) { best_v = v; best_id = i; }
+            }
+        }
+        return best_id;
+    }
+
+    top.reserve((size_t)k + 1);
+    float min_top = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < vocab; i++) {
+        float v = logits[i];
+        if ((int)top.size() >= k && v <= min_top) continue;
+        // Only check penalty if this candidate could enter top-k
+        for (size_t j = 0; j < pen_ids.size(); j++) {
+            if (pen_ids[j] == i) { v = pen_vals[j]; break; }
+        }
+        if ((int)top.size() < k) {
+            top.push_back({v, i});
+            if ((int)top.size() == k) {
+                std::make_heap(top.begin(), top.end(),
+                               [](const auto& a, const auto& b) { return a.first > b.first; });
+                min_top = top.front().first;
+            }
+        } else if (v > min_top) {
+            std::pop_heap(top.begin(), top.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+            top.back() = {v, i};
+            std::push_heap(top.begin(), top.end(),
+                           [](const auto& a, const auto& b) { return a.first > b.first; });
+            min_top = top.front().first;
+        }
+    }
+    std::sort(top.begin(), top.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    const float inv_t = 1.0f / gp.temperature;
+    const float max_s = top[0].first * inv_t;
+    std::vector<double> probs(top.size());
+    double sum = 0.0;
+    for (size_t i = 0; i < top.size(); i++) {
+        double p = std::exp((double)top[i].first * inv_t - (double)max_s);
+        probs[i] = p;
+        sum += p;
+    }
+    if (sum <= 0.0 || !std::isfinite(sum))
+        return top[0].second;
+
+    const double top_p = std::max(0.05, std::min(1.0, (double)gp.top_p));
+    double cum = 0.0;
+    size_t keep = 0;
+    for (size_t i = 0; i < top.size(); i++) {
+        probs[i] /= sum;
+        cum += probs[i];
+        keep = i + 1;
+        if (cum >= top_p) break;
+    }
+
+    std::uniform_real_distribution<double> uni(0.0, cum);
+    double r = uni(rng);
+    double acc = 0.0;
+    for (size_t i = 0; i < keep; i++) {
+        acc += probs[i];
+        if (r <= acc) return top[i].second;
+    }
+    return top[keep - 1].second;
+}
+
+bool root_json_is_closed(const std::string& text, int initial_depth = 0) {
+    // Skip any <think>...</think> preamble if present (only when not prefilled inside JSON)
+    size_t pos = 0;
+    if (initial_depth == 0) {
+        size_t th_open = text.find("<think>");
+        if (th_open != std::string::npos) {
+            size_t th_close = text.find("</think>", th_open + 7);
+            if (th_close == std::string::npos) return false;
+            pos = th_close + 8;
+        }
+    }
+    bool started = (initial_depth > 0);
+    bool in_str = false;
+    bool esc = false;
+    int depth = initial_depth;
+    for (size_t i = pos; i < text.size(); i++) {
+        char c = text[i];
+        if (in_str) {
+            if (esc) { esc = false; }
+            else if (c == '\\') { esc = true; }
+            else if (c == '"') { in_str = false; }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '{') {
+            started = true;
+            depth++;
+        } else if (c == '}' && started) {
+            depth--;
+            if (depth == 0) return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool qwen3vl_generate_text(const std::string& te_safetensors_path,
+                           const RuntimeConfig& config,
+                           const Qwen3VLTokenizer& tokenizer,
+                           const std::vector<int>& prompt_ids,
+                           const std::vector<PreparedEditImage>& edit_images,
+                           const Qwen3VLGenParams& gen_params,
+                           std::string& out_text,
+                           int* out_num_tokens,
+                           double* out_elapsed_ms,
+                           const std::function<void(int, int)>& progress_cb,
+                           const std::atomic<bool>* cancel_flag,
+                           std::string* error) {
+    out_text.clear();
+    if (out_num_tokens) *out_num_tokens = 0;
+    const auto t_start = Clock::now();
+
+    auto is_cancelled = [&]() -> bool {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            if (error) *error = "Enhancement cancelled";
+            return true;
+        }
+        return false;
+    };
+    if (is_cancelled()) return false;
+
+    SafetensorsFile st;
+    if (!st.open(te_safetensors_path, error))
+        return false;
+
+    const TensorInfo* emb_info = st.find("model.language_model.embed_tokens.weight");
+    if (!emb_info || emb_info->shape.size() != 2 || emb_info->shape[1] != kLlmHidden) {
+        if (error) *error = "qwen3vl_generate_text: missing embed_tokens.weight";
+        return false;
+    }
+    const int vocab_size = (int)emb_info->shape[0];
+    const bool emb_is_int8 = (emb_info->dtype == TensorDType::I8);
+    ComfyQuantInfo emb_qi;
+    std::vector<float> emb_scales;
+    if (emb_is_int8) {
+        st.read_comfy_quant("model.language_model.embed_tokens", emb_qi);
+        if (!st.read_f32("model.language_model.embed_tokens.weight_scale", emb_scales)) {
+            if (error) *error = "qwen3vl_generate_text: missing embed_tokens.weight_scale";
+            return false;
+        }
+    }
+
+    auto lookup_one_token = [&](int id, ncnn::Mat& out_row) {
+        if (id < 0 || id >= vocab_size) id = 0;
+        out_row.create(kLlmHidden, 1);
+        float* dst = out_row.row(0);
+        const uint8_t* raw = st.raw_data(*emb_info);
+        if (emb_is_int8) {
+            const int8_t* row_i8 = reinterpret_cast<const int8_t*>(raw) + (size_t)id * kLlmHidden;
+            const float sc = emb_scales.size() == (size_t)vocab_size ? emb_scales[id] : emb_scales[0];
+            for (int c = 0; c < kLlmHidden; c++) dst[c] = (float)row_i8[c] * sc;
+            if (emb_qi.convrot)
+                convrot256_cpu_inplace(dst, kLlmHidden / 256);
+        } else if (emb_info->dtype == TensorDType::BF16) {
+            const uint16_t* row_bf16 = reinterpret_cast<const uint16_t*>(raw) + (size_t)id * kLlmHidden;
+            for (int c = 0; c < kLlmHidden; c++) dst[c] = bf16_to_f32(row_bf16[c]);
+        } else if (emb_info->dtype == TensorDType::F16) {
+            const uint16_t* row_f16 = reinterpret_cast<const uint16_t*>(raw) + (size_t)id * kLlmHidden;
+            for (int c = 0; c < kLlmHidden; c++) dst[c] = f16_to_f32(row_f16[c]);
+        } else {
+            const float* row_f32 = reinterpret_cast<const float*>(raw) + (size_t)id * kLlmHidden;
+            std::memcpy(dst, row_f32, (size_t)kLlmHidden * sizeof(float));
+        }
+    };
+
+    // 1. Optional Vision Encoder pass (unloaded before loading 36-layer LLM)
+    std::vector<VisionImageFeatures> vis_feats;
+    if (!edit_images.empty()) {
+        std::vector<float> pos_table;
+        if (!st.read_f32("model.visual.pos_embed.weight", pos_table) ||
+            pos_table.size() != (size_t)kVisPosSide * kVisPosSide * kVisHidden) {
+            if (error) *error = "failed to read model.visual.pos_embed.weight";
+            return false;
+        }
+        GraphBuilder vgb;
+        if (!build_vision_graph(st, vgb)) {
+            if (error) *error = "failed to build Qwen3-VL vision encoder graph";
+            return false;
+        }
+        ScopedVkAllocators vk_allocs(config);
+        ncnn::Net vnet;
+        vnet.opt = make_ncnn_option(config, config.low_vram > 0);
+        vk_allocs.attach(vnet);
+        if (!vgb.load_into(vnet, error))
+            return false;
+
+        vis_feats.resize(edit_images.size());
+        for (size_t i = 0; i < edit_images.size(); i++) {
+            if (is_cancelled()) return false;
+            ncnn::Mat patch_m, pos_m, cos_m, sin_m;
+            prepare_vision_inputs(edit_images[i], pos_table, patch_m, pos_m, cos_m, sin_m);
+            vis_feats[i].merged_tokens = edit_images[i].merged_tokens;
+            {
+                ncnn::Extractor ex = vnet.create_extractor();
+                if (ex.input("in_patch", patch_m) != 0 ||
+                    ex.input("in_pos", pos_m) != 0 ||
+                    ex.input("in_cos", cos_m) != 0 ||
+                    ex.input("in_sin", sin_m) != 0 ||
+                    ex.extract("out_merged", vis_feats[i].merged) != 0 ||
+                    ex.extract("out_deep0", vis_feats[i].deepstack[0]) != 0 ||
+                    ex.extract("out_deep1", vis_feats[i].deepstack[1]) != 0 ||
+                    ex.extract("out_deep2", vis_feats[i].deepstack[2]) != 0) {
+                    if (error) *error = "vision encoder failed during prompt enhance";
+                    return false;
+                }
+            }
+            if (edit_images.size() > 1)
+                vk_allocs.clear();
+        }
+    }
+    if (is_cancelled()) return false;
+
+    // 2. Build prefill inputs
+    ncnn::Mat pre_embeds, pre_deep[3], pre_cos, pre_sin, pre_mask;
+    if (!lookup_embeddings(st, prompt_ids, vis_feats, pre_embeds, pre_deep, error))
+        return false;
+    vis_feats.clear();
+    int next_rope_pos = 0;
+    build_llm_mrope_and_mask(prompt_ids, edit_images, pre_cos, pre_sin, pre_mask, &next_rope_pos);
+
+    const int max_new = std::max(1, std::min(2048, gen_params.max_new_tokens));
+    const int prefill_len = (int)prompt_ids.size();
+    const int max_total_seq = prefill_len + max_new + 4;
+
+    double inv_freq[64];
+    for (int i = 0; i < 64; i++)
+        inv_freq[i] = 1.0 / std::pow(kLlmRopeTheta, (double)(2 * i) / (double)kLlmHeadDim);
+
+    // 3. Decide VRAM vs host placement for 36-layer LLM + lm_head (~4.2 GB INT8 or ~8.4 GB BF16) + KV cache
+    bool llm_host = (config.low_vram > 0);
+    bool use_vulkan = false;
+#if NCNN_VULKAN
+    int gpu_id = config.gpu_id;
+    ncnn::VulkanDevice* vkdev = nullptr;
+    if (config.use_vulkan && ncnn::get_gpu_count() > 0) {
+        if (gpu_id < 0 || gpu_id >= ncnn::get_gpu_count())
+            gpu_id = ncnn::get_default_gpu_index();
+        vkdev = ncnn::get_gpu_device(gpu_id);
+        use_vulkan = (vkdev != nullptr);
+    }
+    if (use_vulkan && config.low_vram < 0) {
+        const TensorInfo* probe = st.find("model.language_model.layers.0.mlp.gate_proj.weight");
+        uint64_t est_bytes = (probe && probe->dtype == TensorDType::I8)
+            ? 4300ull * 1024 * 1024 : 8600ull * 1024 * 1024;
+        uint64_t kv_bytes = (uint64_t)kLlmTotalLayers * 2ull * (uint64_t)max_total_seq * (uint64_t)(kLlmKvHeads * kLlmHeadDim) * 2ull;
+        uint64_t reserve = 900ull * 1024 * 1024 + kv_bytes;
+        uint64_t budget = query_gpu_budget(config);
+        if (est_bytes + reserve > budget)
+            llm_host = true;
+        fprintf(stderr, "qwen3vl_gen: weights=%s (est=%llu MB, kv=%llu MB, budget=%llu MB)\n",
+                llm_host ? "host" : "vram",
+                (unsigned long long)(est_bytes >> 20),
+                (unsigned long long)(kv_bytes >> 20),
+                (unsigned long long)(budget >> 20));
+    }
+#endif
+
+    GraphBuilder lgb;
+    if (!build_llm_gen_graph(st, lgb)) {
+        if (error) *error = "failed to build Qwen3-VL autoregressive LLM graph";
+        return false;
+    }
+    GraphBuilder hgb;
+    if (!build_lm_head_graph(st, hgb)) {
+        if (error) *error = "failed to build Qwen3-VL lm_head graph";
+        return false;
+    }
+
+    uint64_t seed = gen_params.seed;
+    if (seed == 0) {
+        std::random_device rd;
+        seed = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    }
+    std::mt19937_64 rng(seed);
+    std::vector<int> generated_ids;
+    generated_ids.reserve((size_t)max_new);
+
+    ncnn::Mat zero_deep(kLlmHidden, 1);
+    zero_deep.fill(0.f);
+
+#if NCNN_VULKAN
+    if (use_vulkan) {
+        // Declare allocators BEFORE Nets and VkMats so destructors run in safe reverse order.
+        ncnn::VkBlobAllocator blob_alloc(vkdev);
+        ncnn::VkBlobAllocator kv_alloc(vkdev);
+        ncnn::VkStagingAllocator staging_alloc(vkdev);
+        ncnn::Net lnet;
+        ncnn::Net head_net;
+
+        lnet.opt = make_ncnn_option(config, llm_host);
+        lnet.set_vulkan_device(gpu_id);
+        lnet.opt.blob_vkallocator = &blob_alloc;
+        lnet.opt.workspace_vkallocator = &blob_alloc;
+        lnet.opt.staging_vkallocator = &staging_alloc;
+        if (!lgb.load_into(lnet, error))
+            return false;
+
+        head_net.opt = make_ncnn_option(config, llm_host);
+        head_net.set_vulkan_device(gpu_id);
+        head_net.opt.blob_vkallocator = &blob_alloc;
+        head_net.opt.workspace_vkallocator = &blob_alloc;
+        head_net.opt.staging_vkallocator = &staging_alloc;
+        if (!hgb.load_into(head_net, error))
+            return false;
+
+        std::array<ncnn::VkMat, kLlmTotalLayers> kv_k, kv_v;
+
+        auto run_head = [&](const ncnn::Mat& h_row, ncnn::Mat& logits) -> bool {
+            ncnn::Extractor hex = head_net.create_extractor();
+            if (hex.input("in_h", h_row) != 0 || hex.extract("out_logits", logits) != 0 ||
+                logits.w < vocab_size) {
+                if (error) *error = "qwen3vl_generate_text: lm_head forward failed";
+                return false;
+            }
+            return true;
+        };
+
+        auto run_llm_step = [&](const ncnn::Mat& embeds, const ncnn::Mat deep[3],
+                                const ncnn::Mat& cos_m, const ncnn::Mat& sin_m, const ncnn::Mat& mask_m,
+                                bool has_past, ncnn::Mat& out_hidden) -> bool {
+            std::array<ncnn::VkMat, kLlmTotalLayers> next_k, next_v;
+            {
+                ncnn::VkCompute cmd(vkdev);
+                ncnn::Extractor ex = lnet.create_extractor();
+                ex.set_kvcache_vkallocator(&kv_alloc);
+                ex.set_kvcache_max_seqlen_hint(max_total_seq);
+                ex.set_blob_vkallocator(&blob_alloc);
+                ex.set_workspace_vkallocator(&blob_alloc);
+                ex.set_staging_vkallocator(&staging_alloc);
+
+                int ret = ex.input("in_embeds", embeds) |
+                          ex.input("in_cos", cos_m) |
+                          ex.input("in_sin", sin_m) |
+                          ex.input("in_mask", mask_m) |
+                          ex.input("in_deep0", deep[0]) |
+                          ex.input("in_deep1", deep[1]) |
+                          ex.input("in_deep2", deep[2]);
+                if (has_past) {
+                    for (int i = 0; i < kLlmTotalLayers; i++) {
+                        const std::string si = std::to_string(i);
+                        ret |= ex.input(("past_k_" + si).c_str(), kv_k[i]);
+                        ret |= ex.input(("past_v_" + si).c_str(), kv_v[i]);
+                        kv_k[i].release();
+                        kv_v[i].release();
+                    }
+                }
+                if (ret != 0) {
+                    if (error) *error = "qwen3vl_generate_text: LLM input failed";
+                    return false;
+                }
+
+                ncnn::VkMat hidden_vk;
+                if (ex.extract("out_hidden", hidden_vk, cmd) != 0 || hidden_vk.empty()) {
+                    if (error) *error = "qwen3vl_generate_text: LLM hidden extract failed";
+                    return false;
+                }
+                for (int i = 0; i < kLlmTotalLayers; i++) {
+                    const std::string si = std::to_string(i);
+                    if (ex.extract(("out_k_" + si).c_str(), next_k[i], cmd) != 0 ||
+                        ex.extract(("out_v_" + si).c_str(), next_v[i], cmd) != 0) {
+                        if (error) *error = "qwen3vl_generate_text: KV extract failed at layer " + si;
+                        return false;
+                    }
+                }
+                cmd.record_download(hidden_vk, out_hidden, lnet.opt);
+                if (cmd.submit_and_wait() != 0) {
+                    if (error) *error = "qwen3vl_generate_text: Vulkan submit failed";
+                    return false;
+                }
+            }
+            for (int i = 0; i < kLlmTotalLayers; i++) {
+                kv_k[i] = next_k[i];
+                kv_v[i] = next_v[i];
+            }
+            return true;
+        };
+
+        // Prefill
+        ncnn::Mat pre_hidden;
+        if (!run_llm_step(pre_embeds, pre_deep, pre_cos, pre_sin, pre_mask, false, pre_hidden))
+            return false;
+        // Free prefill activation slabs immediately (KV cache lives safely in kv_alloc!)
+        blob_alloc.clear();
+        pre_embeds.release();
+        for (int k = 0; k < 3; k++) pre_deep[k].release();
+        pre_cos.release(); pre_sin.release(); pre_mask.release();
+
+        ncnn::Mat last_h(kLlmHidden, 1);
+        std::memcpy(last_h.row(0), pre_hidden.row(prefill_len - 1), (size_t)kLlmHidden * sizeof(float));
+        pre_hidden.release();
+
+        ncnn::Mat logits;
+        if (!run_head(last_h, logits))
+            return false;
+        int next_id = sample_next_token(logits.row(0), vocab_size, generated_ids, gen_params, rng);
+
+        // Autoregressive decode loop
+        int past_len = prefill_len;
+        ncnn::Mat dec_deep[3] = {zero_deep, zero_deep, zero_deep};
+        ncnn::Mat dec_cos(kLlmHeadDim / 2, 1), dec_sin(kLlmHeadDim / 2, 1);
+
+        for (int step = 0; step < max_new; step++) {
+            if (is_cancelled()) return false;
+            if (next_id == kTokenImEnd || next_id == kTokenEndOfText)
+                break;
+
+            generated_ids.push_back(next_id);
+            if (progress_cb && ((step & 7) == 0 || step + 1 == max_new))
+                progress_cb((int)generated_ids.size(), max_new);
+
+            if (gen_params.stop_on_json_close && generated_ids.size() >= 12) {
+                std::string partial = tokenizer.decode(generated_ids, false);
+                if (root_json_is_closed(partial, gen_params.json_initial_depth))
+                    break;
+            }
+            if (step + 1 >= max_new)
+                break;
+
+            ncnn::Mat dec_emb;
+            lookup_one_token(next_id, dec_emb);
+            float* cp = dec_cos.row(0);
+            float* sp = dec_sin.row(0);
+            const double pos = (double)(next_rope_pos++);
+            for (int i = 0; i < 64; i++) {
+                double ang = pos * inv_freq[i];
+                cp[i] = (float)std::cos(ang);
+                sp[i] = (float)std::sin(ang);
+            }
+            ncnn::Mat dec_mask(past_len + 1, 1);
+            dec_mask.fill(0.f);
+
+            ncnn::Mat dec_hidden;
+            if (!run_llm_step(dec_emb, dec_deep, dec_cos, dec_sin, dec_mask, true, dec_hidden))
+                return false;
+            past_len++;
+
+            if (!run_head(dec_hidden, logits))
+                return false;
+            next_id = sample_next_token(logits.row(0), vocab_size, generated_ids, gen_params, rng);
+        }
+
+        for (int i = 0; i < kLlmTotalLayers; i++) {
+            kv_k[i].release();
+            kv_v[i].release();
+        }
+        kv_alloc.clear();
+        blob_alloc.clear();
+        staging_alloc.clear();
+    } else
+#endif
+    {
+        // CPU path with native ncnn SDPA KV-cache
+        ncnn::UnlockedPoolAllocator cpu_kv_alloc;
+        ncnn::Net lnet;
+        ncnn::Net head_net;
+        lnet.opt = make_ncnn_option(config, false);
+        lnet.opt.use_vulkan_compute = false;
+        if (!lgb.load_into(lnet, error))
+            return false;
+        head_net.opt = make_ncnn_option(config, false);
+        head_net.opt.use_vulkan_compute = false;
+        if (!hgb.load_into(head_net, error))
+            return false;
+
+        std::array<ncnn::Mat, kLlmTotalLayers> kv_k, kv_v;
+        auto run_head = [&](const ncnn::Mat& h_row, ncnn::Mat& logits) -> bool {
+            ncnn::Extractor hex = head_net.create_extractor();
+            if (hex.input("in_h", h_row) != 0 || hex.extract("out_logits", logits) != 0 || logits.w < vocab_size) {
+                if (error) *error = "qwen3vl_generate_text: CPU lm_head failed";
+                return false;
+            }
+            return true;
+        };
+        auto run_llm_step = [&](const ncnn::Mat& embeds, const ncnn::Mat deep[3],
+                                const ncnn::Mat& cos_m, const ncnn::Mat& sin_m, const ncnn::Mat& mask_m,
+                                bool has_past, ncnn::Mat& out_hidden) -> bool {
+            ncnn::Extractor ex = lnet.create_extractor();
+            ex.set_kvcache_allocator(&cpu_kv_alloc);
+            ex.set_kvcache_max_seqlen_hint(max_total_seq);
+            int ret = ex.input("in_embeds", embeds) |
+                      ex.input("in_cos", cos_m) |
+                      ex.input("in_sin", sin_m) |
+                      ex.input("in_mask", mask_m) |
+                      ex.input("in_deep0", deep[0]) |
+                      ex.input("in_deep1", deep[1]) |
+                      ex.input("in_deep2", deep[2]);
+            if (has_past) {
+                for (int i = 0; i < kLlmTotalLayers; i++) {
+                    const std::string si = std::to_string(i);
+                    ret |= ex.input(("past_k_" + si).c_str(), kv_k[i]);
+                    ret |= ex.input(("past_v_" + si).c_str(), kv_v[i]);
+                    kv_k[i].release();
+                    kv_v[i].release();
+                }
+            }
+            if (ret != 0 || ex.extract("out_hidden", out_hidden) != 0) {
+                if (error) *error = "qwen3vl_generate_text: CPU LLM step failed";
+                return false;
+            }
+            for (int i = 0; i < kLlmTotalLayers; i++) {
+                const std::string si = std::to_string(i);
+                if (ex.extract(("out_k_" + si).c_str(), kv_k[i]) != 0 ||
+                    ex.extract(("out_v_" + si).c_str(), kv_v[i]) != 0) {
+                    if (error) *error = "qwen3vl_generate_text: CPU KV extract failed";
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        ncnn::Mat pre_hidden;
+        if (!run_llm_step(pre_embeds, pre_deep, pre_cos, pre_sin, pre_mask, false, pre_hidden))
+            return false;
+        ncnn::Mat last_h(kLlmHidden, 1);
+        std::memcpy(last_h.row(0), pre_hidden.row(prefill_len - 1), (size_t)kLlmHidden * sizeof(float));
+        ncnn::Mat logits;
+        if (!run_head(last_h, logits))
+            return false;
+        int next_id = sample_next_token(logits.row(0), vocab_size, generated_ids, gen_params, rng);
+
+        int past_len = prefill_len;
+        ncnn::Mat dec_deep[3] = {zero_deep, zero_deep, zero_deep};
+        ncnn::Mat dec_cos(kLlmHeadDim / 2, 1), dec_sin(kLlmHeadDim / 2, 1);
+        for (int step = 0; step < max_new; step++) {
+            if (is_cancelled()) return false;
+            if (next_id == kTokenImEnd || next_id == kTokenEndOfText)
+                break;
+            generated_ids.push_back(next_id);
+            if (progress_cb && ((step & 7) == 0 || step + 1 == max_new))
+                progress_cb((int)generated_ids.size(), max_new);
+            if (gen_params.stop_on_json_close && generated_ids.size() >= 12) {
+                std::string partial = tokenizer.decode(generated_ids, false);
+                if (root_json_is_closed(partial, gen_params.json_initial_depth))
+                    break;
+            }
+            if (step + 1 >= max_new)
+                break;
+            ncnn::Mat dec_emb;
+            lookup_one_token(next_id, dec_emb);
+            float* cp = dec_cos.row(0);
+            float* sp = dec_sin.row(0);
+            const double pos = (double)(next_rope_pos++);
+            for (int i = 0; i < 64; i++) {
+                double ang = pos * inv_freq[i];
+                cp[i] = (float)std::cos(ang);
+                sp[i] = (float)std::sin(ang);
+            }
+            ncnn::Mat dec_mask(past_len + 1, 1);
+            dec_mask.fill(0.f);
+            ncnn::Mat dec_hidden;
+            if (!run_llm_step(dec_emb, dec_deep, dec_cos, dec_sin, dec_mask, true, dec_hidden))
+                return false;
+            past_len++;
+            if (!run_head(dec_hidden, logits))
+                return false;
+            next_id = sample_next_token(logits.row(0), vocab_size, generated_ids, gen_params, rng);
+        }
+    }
+
+    st.close();
+    trim_host_memory();
+
+    out_text = tokenizer.decode(generated_ids, true);
+    if (out_num_tokens) *out_num_tokens = (int)generated_ids.size();
+    if (out_elapsed_ms) *out_elapsed_ms = ms_since(t_start);
     return true;
 }
 

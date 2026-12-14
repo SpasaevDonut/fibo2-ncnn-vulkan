@@ -320,6 +320,17 @@ struct StudioState {
         info.set("gpu_name", JsonValue::make_string(gpu_name));
         info.set("vram_budget_mb", JsonValue::make_number((int)vram_mb));
 
+        JsonValue enh = JsonValue::make_object();
+        enh.set("backend", JsonValue::make_string(enhance_backend_name(ucfg.default_enhance.backend)));
+        enh.set("mode", JsonValue::make_string(enhance_mode_name(ucfg.default_enhance.mode)));
+        enh.set("llama_bin", JsonValue::make_string(ucfg.default_enhance.llama_bin));
+        enh.set("llama_model", JsonValue::make_string(ucfg.default_enhance.llama_model));
+        enh.set("llama_mmproj", JsonValue::make_string(ucfg.default_enhance.llama_mmproj));
+        enh.set("llama_args", JsonValue::make_string(ucfg.default_enhance.llama_args));
+        enh.set("max_tokens", JsonValue::make_number(ucfg.default_enhance.max_tokens));
+        enh.set("temperature", JsonValue::make_number(ucfg.default_enhance.temperature));
+        info.set("enhance", std::move(enh));
+
         {
             std::lock_guard<std::mutex> lk(mu);
             info.set("busy", JsonValue::make_bool(busy));
@@ -524,6 +535,152 @@ void handle_client(int fd, StudioState& state) {
             }
         }
         ::close(fd);
+        return;
+    }
+
+    // 6b. POST /api/enhance (Prompt Enhancement via built-in Qwen3-VL or external llama.cpp)
+    if (req.method == "POST" && req.path == "/api/enhance") {
+        JsonValue body;
+        std::string parse_err;
+        if (!json_parse(req.body, body, &parse_err) || !body.is_object()) {
+            JsonValue e = JsonValue::make_object();
+            e.set("error", JsonValue::make_string("Invalid JSON body: " + parse_err));
+            send_json(fd, 400, e);
+            ::close(fd);
+            return;
+        }
+
+        std::string prompt;
+        if (const JsonValue* v = body.find("prompt"); v && v->is_string())
+            prompt = v->str_val;
+        if (prompt.empty()) {
+            JsonValue e = JsonValue::make_object();
+            e.set("error", JsonValue::make_string("Prompt is required"));
+            send_json(fd, 400, e);
+            ::close(fd);
+            return;
+        }
+
+        EnhanceConfig ecfg = state.ucfg.default_enhance;
+        if (const JsonValue* v = body.find("backend"); v && v->is_string() && !v->str_val.empty())
+            ecfg.backend = parse_enhance_backend(v->str_val);
+        if (const JsonValue* v = body.find("mode"); v && v->is_string() && !v->str_val.empty())
+            ecfg.mode = parse_enhance_mode(v->str_val);
+        if (const JsonValue* v = body.find("llama_bin"); v && v->is_string())
+            ecfg.llama_bin = v->str_val;
+        if (const JsonValue* v = body.find("llama_model"); v && v->is_string())
+            ecfg.llama_model = v->str_val;
+        if (const JsonValue* v = body.find("llama_mmproj"); v && v->is_string())
+            ecfg.llama_mmproj = v->str_val;
+        if (const JsonValue* v = body.find("llama_args"); v && v->is_string())
+            ecfg.llama_args = v->str_val;
+        if (const JsonValue* v = body.find("max_tokens"); v && v->is_number())
+            ecfg.max_tokens = std::max(64, std::min(2048, (int)v->num_val));
+        if (const JsonValue* v = body.find("temperature"); v && v->is_number())
+            ecfg.temperature = std::max(0.0f, std::min(2.0f, (float)v->num_val));
+        if (const JsonValue* v = body.find("seed"); v && v->is_number())
+            ecfg.seed = (uint64_t)std::max(0.0, v->num_val);
+
+        std::vector<RgbImage> input_images;
+        if (const JsonValue* imgs = body.find("images"); imgs && imgs->is_array()) {
+            for (const auto& item : imgs->arr_val) {
+                if (!item.is_string() || item.str_val.empty()) continue;
+                std::vector<uint8_t> raw_bytes;
+                if (!decode_base64_image(item.str_val, raw_bytes)) {
+                    JsonValue e = JsonValue::make_object();
+                    e.set("error", JsonValue::make_string("Failed to decode base64 image"));
+                    send_json(fd, 400, e);
+                    ::close(fd);
+                    return;
+                }
+                RgbImage rgb;
+                if (!load_rgb_image_memory(raw_bytes.data(), raw_bytes.size(), rgb)) {
+                    JsonValue e = JsonValue::make_object();
+                    e.set("error", JsonValue::make_string("Unsupported reference image format (use PNG/JPEG/WebP)"));
+                    send_json(fd, 400, e);
+                    ::close(fd);
+                    return;
+                }
+                input_images.push_back(std::move(rgb));
+                if (input_images.size() >= 4) break;
+            }
+        }
+
+        std::string job_id = "enh_" + make_timestamp_id();
+        std::thread prev_worker;
+        {
+            std::lock_guard<std::mutex> lk(state.mu);
+            if (state.busy) {
+                JsonValue e = JsonValue::make_object();
+                e.set("error", JsonValue::make_string("Another job is already running"));
+                send_json(fd, 409, e);
+                ::close(fd);
+                return;
+            }
+            state.busy = true;
+            state.current_job_id = job_id;
+            state.cancel_flag.store(false, std::memory_order_relaxed);
+            state.last_progress = ProgressEvent{"enhance", "Enhancing prompt...", 0, 0, 0, 0, 0.05f};
+            prev_worker = std::move(state.worker);
+        }
+        if (prev_worker.joinable())
+            prev_worker.join();
+
+        JsonValue ack = JsonValue::make_object();
+        ack.set("job_id", JsonValue::make_string(job_id));
+        send_json(fd, 200, ack);
+        ::close(fd);
+
+        {
+            std::lock_guard<std::mutex> lk(state.mu);
+            if (g_stop_server.load(std::memory_order_relaxed)) {
+                state.busy = false;
+                return;
+            }
+            state.worker = std::thread([&state, ecfg, prompt = std::move(prompt),
+                                        input_images = std::move(input_images), job_id]() mutable {
+                EnhanceResult res;
+                std::string err;
+                auto prog_cb = [&](const std::string& msg, float frac) {
+                    ProgressEvent ev{"enhance", msg, 0, 0, 0, 0, frac};
+                    {
+                        std::lock_guard<std::mutex> lk(state.mu);
+                        state.last_progress = ev;
+                    }
+                    JsonValue p = JsonValue::make_object();
+                    p.set("job_id", JsonValue::make_string(job_id));
+                    p.set("stage", JsonValue::make_string("enhance"));
+                    p.set("message", JsonValue::make_string(msg));
+                    p.set("fraction", JsonValue::make_number(frac));
+                    state.push_event("progress", p);
+                };
+
+                bool ok = state.pipeline.enhance_prompt(ecfg, prompt, input_images, res, prog_cb, &state.cancel_flag, &err);
+                if (ok) {
+                    JsonValue done = JsonValue::make_object();
+                    done.set("job_id", JsonValue::make_string(job_id));
+                    done.set("enhanced_prompt", JsonValue::make_string(res.enhanced_prompt));
+                    done.set("backend", JsonValue::make_string(res.backend_used));
+                    done.set("tokens", JsonValue::make_number(res.generated_tokens));
+                    done.set("elapsed_s", JsonValue::make_number(std::round(res.elapsed_ms / 10.0) / 100.0));
+                    {
+                        std::lock_guard<std::mutex> lk(state.mu);
+                        state.busy = false;
+                    }
+                    state.push_event("enhance_complete", done);
+                } else {
+                    const bool was_cancelled = state.cancel_flag.load(std::memory_order_relaxed);
+                    JsonValue ev = JsonValue::make_object();
+                    ev.set("job_id", JsonValue::make_string(job_id));
+                    ev.set("error", JsonValue::make_string(err));
+                    {
+                        std::lock_guard<std::mutex> lk(state.mu);
+                        state.busy = false;
+                    }
+                    state.push_event(was_cancelled ? "cancelled" : "error", ev);
+                }
+            });
+        }
         return;
     }
 

@@ -645,6 +645,31 @@ void GraphBuilder::add_sdpa(const std::string& q_blob, const std::string& k_blob
     add_layer_line("SDPA", next_layer("sdpa"), inputs, {out_blob}, ps.str());
 }
 
+void GraphBuilder::add_sdpa_kvcache(const std::string& q_blob, const std::string& k_blob, const std::string& v_blob,
+                                    const std::string& mask_blob,
+                                    const std::string& past_k_blob, const std::string& past_v_blob,
+                                    const std::string& out_blob,
+                                    const std::string& out_k_blob, const std::string& out_v_blob,
+                                    float scale) {
+    std::vector<std::string> inputs = {q_blob, k_blob, v_blob};
+    std::ostringstream ps;
+    if (!mask_blob.empty()) {
+        inputs.push_back(mask_blob);
+        ps << "5=1";
+    } else {
+        ps << "5=0";
+    }
+    inputs.push_back(past_k_blob);
+    inputs.push_back(past_v_blob);
+    ps << " 7=1";
+    if (scale > 0.f) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), " 6=%.9g", scale);
+        ps << buf;
+    }
+    add_layer_line("SDPA", next_layer("sdpakv"), inputs, {out_blob, out_k_blob, out_v_blob}, ps.str());
+}
+
 void GraphBuilder::add_fibo_modulate(const std::string& x_blob, const std::string& scale_blob,
                                      const std::string& split_blob, const std::string& out_blob) {
     std::vector<std::string> inputs = {x_blob, scale_blob};

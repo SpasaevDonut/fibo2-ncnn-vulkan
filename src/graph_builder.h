@@ -132,6 +132,12 @@ public:
                     const std::string& out_blob, bool interleaved);
     void add_sdpa(const std::string& q_blob, const std::string& k_blob, const std::string& v_blob,
                   const std::string& mask_blob, const std::string& out_blob, float scale = 0.f);
+    void add_sdpa_kvcache(const std::string& q_blob, const std::string& k_blob, const std::string& v_blob,
+                          const std::string& mask_blob,
+                          const std::string& past_k_blob, const std::string& past_v_blob,
+                          const std::string& out_blob,
+                          const std::string& out_k_blob, const std::string& out_v_blob,
+                          float scale = 0.f);
 
     void add_fibo_modulate(const std::string& x_blob, const std::string& scale_blob,
                            const std::string& split_blob, const std::string& out_blob);

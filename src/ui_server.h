@@ -12,6 +12,7 @@ struct UiServerConfig {
     int port = 7860;
     std::string output_dir = "outputs";
     std::string ui_dir; // optional override directory containing index.html
+    EnhanceConfig default_enhance;
 };
 
 // Runs the built-in Studio Web UI HTTP+SSE server (blocks until SIGINT/SIGTERM).

@@ -2,6 +2,7 @@
 
 #include "image_io.h"
 #include "lora.h"
+#include "prompt_enhancer.h"
 #include "runtime.h"
 #include "scheduler.h"
 
@@ -80,6 +81,14 @@ public:
                   const std::function<void(const ProgressEvent&)>& progress_cb = nullptr,
                   const std::atomic<bool>* cancel_flag = nullptr,
                   std::string* error = nullptr) const;
+
+    bool enhance_prompt(const EnhanceConfig& ecfg,
+                        const std::string& prompt,
+                        const std::vector<RgbImage>& input_images,
+                        EnhanceResult& out,
+                        const std::function<void(const std::string& msg, float frac)>& progress_cb = nullptr,
+                        const std::atomic<bool>* cancel_flag = nullptr,
+                        std::string* error = nullptr) const;
 
 private:
     ModelPaths paths_;

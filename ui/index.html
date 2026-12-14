@@ -135,6 +135,32 @@ kbd {
   color: var(--muted); cursor: pointer;
 }
 .mini-btn:hover { color: var(--text); border-color: var(--border-hi); }
+.mini-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.mini-btn.accent {
+  border-color: rgba(124, 108, 255, 0.45);
+  background: var(--accent-dim);
+  color: var(--accent-hi);
+}
+.mini-btn.accent:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: #fff;
+}
+.enh-panel {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.enh-panel.open { display: flex; }
+.enh-llama-fields { display: none; flex-direction: column; gap: 7px; }
+.enh-llama-fields.show { display: flex; }
+.enh-panel input[type="text"], .enh-panel input[type="number"], .enh-panel select {
+  font-size: 11.5px;
+  height: 28px;
+}
 
 textarea.prompt-box {
   width: 100%; min-height: 112px; max-height: 260px; resize: vertical;
@@ -579,12 +605,67 @@ details.adv-box[open] summary { border-bottom: 1px solid var(--border); color: v
           <div class="sec-head">
             <span id="promptLabel">Prompt</span>
             <div class="sec-actions">
+              <button class="mini-btn accent" id="enhanceBtn" onclick="startEnhance()" title="Enhance prompt into VGL JSON / Rich Text (X or Ctrl+Shift+E)">
+                ✦ Enhance <kbd>X</kbd>
+              </button>
+              <button class="mini-btn" id="undoEnhanceBtn" onclick="undoEnhance()" style="display:none;" title="Revert to previous prompt">
+                ↩
+              </button>
+              <button class="mini-btn" id="enhanceCfgBtn" onclick="toggleEnhancePanel()" title="Prompt Enhancer settings (Built-in Qwen3-VL / llama.cpp)">
+                ⚙
+              </button>
               <button class="mini-btn" onclick="insertJsonTemplate()" title="Insert/Format Fibo 2.0 VGL JSON (J)">
-                VGL JSON <kbd>J</kbd>
+                JSON <kbd>J</kbd>
               </button>
               <button class="mini-btn" onclick="focusPrompt()" title="Focus prompt (/)">
                 <kbd>/</kbd>
               </button>
+            </div>
+          </div>
+          <div class="enh-panel" id="enhPanel">
+            <div class="fields-2">
+              <div class="field">
+                <label>Enhancer Backend</label>
+                <select id="enhBackend" onchange="onEnhanceCfgChanged()">
+                  <option value="builtin">Built-in Qwen3-VL (autoregressive)</option>
+                  <option value="llama">External llama.cpp binary</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Output Format</label>
+                <select id="enhMode" onchange="onEnhanceCfgChanged()">
+                  <option value="vgl">Fibo 2.0 VGL JSON</option>
+                  <option value="text">Rich Natural Text</option>
+                </select>
+              </div>
+            </div>
+            <div class="enh-llama-fields" id="enhLlamaFields">
+              <div class="field">
+                <label>llama.cpp Binary (llama-cli / llama-mtmd-cli)</label>
+                <input type="text" id="enhLlamaBin" placeholder="llama-cli or /path/to/llama-mtmd-cli" oninput="onEnhanceCfgChanged()">
+              </div>
+              <div class="field">
+                <label>GGUF Model Path</label>
+                <input type="text" id="enhLlamaModel" placeholder="/path/to/model.gguf" oninput="onEnhanceCfgChanged()">
+              </div>
+              <div class="field">
+                <label>Vision mmproj (.gguf, optional for Edit)</label>
+                <input type="text" id="enhLlamaMmproj" placeholder="/path/to/mmproj.gguf (optional)" oninput="onEnhanceCfgChanged()">
+              </div>
+              <div class="field">
+                <label>Extra CLI Args (optional)</label>
+                <input type="text" id="enhLlamaArgs" placeholder="-ngl 99 -c 4096" oninput="onEnhanceCfgChanged()">
+              </div>
+            </div>
+            <div class="fields-2">
+              <div class="field">
+                <label>Max Tokens</label>
+                <input type="number" id="enhMaxTokens" min="64" max="2048" step="64" value="768" oninput="onEnhanceCfgChanged()">
+              </div>
+              <div class="field">
+                <label>Temperature (0=greedy)</label>
+                <input type="number" id="enhTemp" min="0" max="2" step="0.05" value="0.6" oninput="onEnhanceCfgChanged()">
+              </div>
             </div>
           </div>
           <textarea class="prompt-box" id="promptInput"
@@ -816,6 +897,7 @@ details.adv-box[open] summary { border-bottom: 1px solid var(--border); color: v
       <div class="kb-row"><span>Randomize Seed</span><div class="kb-keys"><kbd>R</kbd></div></div>
       <div class="kb-row"><span>Lock / Unlock Seed</span><div class="kb-keys"><kbd>L</kbd></div></div>
       <div class="kb-row"><span>Insert / Format VGL JSON</span><div class="kb-keys"><kbd>J</kbd></div></div>
+      <div class="kb-row"><span>Enhance Prompt (VGL / Text)</span><div class="kb-keys"><kbd>X</kbd> or <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>E</kbd></div></div>
       <div class="kb-row"><span>Toggle LoRA Multi-Select</span><div class="kb-keys"><kbd>A</kbd></div></div>
       <div class="kb-row"><span>Download Output PNG</span><div class="kb-keys"><kbd>D</kbd></div></div>
       <div class="kb-row"><span>Copy Seed / Reuse Params</span><div class="kb-keys"><kbd>C</kbd> / <kbd>U</kbd></div></div>
@@ -846,6 +928,8 @@ const state = {
   timerHandle: null,
   lastFrac: 0,
   serverInfo: null,
+  prevPromptBeforeEnhance: null,
+  enhPanelOpen: false,
 };
 
 const $ = id => document.getElementById(id);
@@ -1415,6 +1499,7 @@ async function deleteCurrent() {
 function setBusy(busy) {
   state.busy = busy;
   $('runBtn').disabled = busy;
+  $('enhanceBtn').disabled = busy;
   $('cancelBtn').classList.toggle('show', busy);
   $('progressHud').classList.toggle('show', busy);
   $('hwPill').classList.toggle('busy', busy);
@@ -1426,6 +1511,109 @@ function setBusy(busy) {
   } else {
     clearInterval(state.timerHandle);
     state.timerHandle = null;
+  }
+}
+
+function toggleEnhancePanel(force) {
+  state.enhPanelOpen = force !== undefined ? force : !state.enhPanelOpen;
+  $('enhPanel').classList.toggle('open', state.enhPanelOpen);
+}
+
+function syncEnhanceLlamaVisibility() {
+  const isLlama = $('enhBackend').value === 'llama';
+  $('enhLlamaFields').classList.toggle('show', isLlama);
+}
+
+function loadEnhanceSettings(serverEnh) {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem('fibo2_enhance_cfg') || '{}'); } catch (_) {}
+  const def = serverEnh || {};
+  const srvBackend = (def.backend === 'llama' || (def.backend === 'auto' && def.llama_model)) ? 'llama' : 'builtin';
+  $('enhBackend').value = saved.backend || srvBackend;
+  $('enhMode').value = saved.mode || def.mode || 'vgl';
+  $('enhLlamaBin').value = saved.llama_bin !== undefined ? saved.llama_bin : (def.llama_bin || '');
+  $('enhLlamaModel').value = saved.llama_model !== undefined ? saved.llama_model : (def.llama_model || '');
+  $('enhLlamaMmproj').value = saved.llama_mmproj !== undefined ? saved.llama_mmproj : (def.llama_mmproj || '');
+  $('enhLlamaArgs').value = saved.llama_args !== undefined ? saved.llama_args : (def.llama_args || '');
+  $('enhMaxTokens').value = saved.max_tokens || def.max_tokens || 768;
+  $('enhTemp').value = saved.temperature !== undefined ? saved.temperature : (def.temperature !== undefined ? def.temperature : 0.6);
+  syncEnhanceLlamaVisibility();
+}
+
+function onEnhanceCfgChanged() {
+  syncEnhanceLlamaVisibility();
+  const cfg = {
+    backend: $('enhBackend').value,
+    mode: $('enhMode').value,
+    llama_bin: $('enhLlamaBin').value.trim(),
+    llama_model: $('enhLlamaModel').value.trim(),
+    llama_mmproj: $('enhLlamaMmproj').value.trim(),
+    llama_args: $('enhLlamaArgs').value.trim(),
+    max_tokens: parseInt($('enhMaxTokens').value || '768', 10),
+    temperature: parseFloat($('enhTemp').value || '0.6'),
+  };
+  try { localStorage.setItem('fibo2_enhance_cfg', JSON.stringify(cfg)); } catch (_) {}
+}
+
+function undoEnhance() {
+  if (state.prevPromptBeforeEnhance === null) return;
+  const el = $('promptInput');
+  el.value = state.prevPromptBeforeEnhance;
+  el.classList.toggle('json-mode', el.value.trim().startsWith('{'));
+  state.prevPromptBeforeEnhance = null;
+  $('undoEnhanceBtn').style.display = 'none';
+  showToast('Restored previous prompt');
+}
+
+async function startEnhance() {
+  if (state.busy) return;
+  const prompt = $('promptInput').value.trim();
+  if (!prompt) {
+    showToast('Enter a prompt to enhance first', true);
+    focusPrompt();
+    return;
+  }
+  const backend = $('enhBackend').value;
+  const llamaModel = $('enhLlamaModel').value.trim();
+  if (backend === 'llama' && !llamaModel) {
+    toggleEnhancePanel(true);
+    showToast('Set GGUF Model Path for llama.cpp backend', true);
+    $('enhLlamaModel').focus();
+    return;
+  }
+  state.prevPromptBeforeEnhance = $('promptInput').value;
+
+  const payload = {
+    prompt,
+    backend,
+    mode: $('enhMode').value,
+    llama_bin: $('enhLlamaBin').value.trim(),
+    llama_model: llamaModel,
+    llama_mmproj: $('enhLlamaMmproj').value.trim(),
+    llama_args: $('enhLlamaArgs').value.trim(),
+    max_tokens: parseInt($('enhMaxTokens').value || '768', 10),
+    temperature: parseFloat($('enhTemp').value || '0.6'),
+    images: state.mode === 'edit' ? state.refs.map(r => r.dataUrl) : [],
+  };
+
+  setBusy(true);
+  $('progMsg').textContent = backend === 'llama' ? 'Launching llama.cpp enhancer...' : 'Enhancing prompt with Qwen3-VL...';
+  $('progFill').style.width = '5%';
+
+  try {
+    const resp = await fetch('/api/enhance', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setBusy(false);
+      showToast(data.error || 'Enhance request failed', true);
+    }
+  } catch (e) {
+    setBusy(false);
+    showToast('Server connection error', true);
   }
 }
 
@@ -1521,9 +1709,21 @@ function connectSSE() {
       showToast(`Done in ${items[0].total_s}s (${items[0].width}×${items[0].height})`);
     }
   });
+  es.addEventListener('enhance_complete', e => {
+    const d = JSON.parse(e.data);
+    setBusy(false);
+    if (d.enhanced_prompt) {
+      const el = $('promptInput');
+      el.value = d.enhanced_prompt;
+      el.classList.toggle('json-mode', d.enhanced_prompt.trim().startsWith('{'));
+      if (state.prevPromptBeforeEnhance !== null)
+        $('undoEnhanceBtn').style.display = 'inline-flex';
+      showToast(`Enhanced via ${d.backend} (${d.tokens} tok, ${d.elapsed_s}s)`);
+    }
+  });
   es.addEventListener('cancelled', () => {
     setBusy(false);
-    showToast('Generation cancelled');
+    showToast('Cancelled');
   });
   es.addEventListener('error', e => {
     if (e.data) {
@@ -1550,10 +1750,15 @@ function isTypingElement(el) {
 window.addEventListener('keydown', e => {
   const typing = isTypingElement(document.activeElement);
 
-  // Always active: Ctrl/Cmd + Enter => Generate/Edit
+  // Always active: Ctrl/Cmd + Enter => Generate/Edit; Ctrl/Cmd + Shift + E => Enhance prompt
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     e.preventDefault();
     startGenerate();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+    e.preventDefault();
+    startEnhance();
     return;
   }
 
@@ -1584,6 +1789,7 @@ window.addEventListener('keydown', e => {
   else if (k === 'r') { e.preventDefault(); randomizeSeed(); }
   else if (k === 'l') { e.preventDefault(); toggleSeedLock(); }
   else if (k === 'j') { e.preventDefault(); insertJsonTemplate(); }
+  else if (k === 'x') { e.preventDefault(); startEnhance(); }
   else if (k === 'a') { e.preventDefault(); toggleLoraMenu(); }
   else if (k === 's') { e.preventDefault(); sendCurrentToEdit(); }
   else if (k === 'u') { e.preventDefault(); reuseCurrentParams(); }
@@ -1640,6 +1846,7 @@ async function init() {
     $('hwText').textContent = `${info.gpu_name}${vramGb}`;
     $('stepsInput').value = info.default_steps;
     $('cfgInput').value = info.default_cfg;
+    loadEnhanceSettings(info.enhance);
     if (info.busy) setBusy(true);
 
     const loraData = await loraRes.json();
