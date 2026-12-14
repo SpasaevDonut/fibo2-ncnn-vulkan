@@ -33,7 +33,7 @@ private:
     std::string byte_encode(const std::string& text) const;
     std::string byte_decode(const std::string& text) const;
     static std::vector<std::string> pretokenize_byte_level(const std::string& text);
-    const std::vector<std::string>& bpe_cached(const std::string& piece) const;
+    std::vector<std::string> bpe_cached(const std::string& piece) const;
     std::vector<std::string> bpe_piece(const std::string& piece) const;
 
     static bool is_unicode_space(uint32_t cp);

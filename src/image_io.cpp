@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <csetjmp>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -13,6 +14,19 @@
 
 namespace fibo2 {
 namespace {
+
+constexpr uint64_t kMaxImageDim = 32768;
+constexpr uint64_t kMaxImagePixels = 100ull * 1000 * 1000;
+
+struct SafeJpegErrorMgr {
+    jpeg_error_mgr pub;
+    jmp_buf setjmp_buffer;
+};
+
+void safe_jpeg_error_exit(j_common_ptr cinfo) {
+    auto* myerr = reinterpret_cast<SafeJpegErrorMgr*>(cinfo->err);
+    longjmp(myerr->setjmp_buffer, 1);
+}
 
 bool read_file_bytes(const std::string& path, std::vector<uint8_t>& buf) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -56,16 +70,23 @@ bool decode_png_mem(const uint8_t* data, size_t size, RgbImage& out) {
         png_destroy_read_struct(&png, nullptr, nullptr);
         return false;
     }
+    // Declare C++ buffers BEFORE setjmp so their destructors always run if libpng longjmps.
+    std::vector<uint8_t> rgba;
+    std::vector<png_bytep> rows;
+    PngMemRead reader{data, size, 0};
     if (setjmp(png_jmpbuf(png))) {
         png_destroy_read_struct(&png, &info, nullptr);
         return false;
     }
-    PngMemRead reader{data, size, 0};
     png_set_read_fn(png, &reader, png_read_cb);
     png_read_info(png, info);
 
     png_uint_32 w = png_get_image_width(png, info);
     png_uint_32 h = png_get_image_height(png, info);
+    if (w == 0 || h == 0 || w > kMaxImageDim || h > kMaxImageDim || (uint64_t)w * h > kMaxImagePixels) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        return false;
+    }
     int bit_depth = png_get_bit_depth(png, info);
     int color_type = png_get_color_type(png, info);
 
@@ -79,8 +100,8 @@ bool decode_png_mem(const uint8_t* data, size_t size, RgbImage& out) {
         png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
 
     png_read_update_info(png, info);
-    std::vector<uint8_t> rgba((size_t)w * h * 4);
-    std::vector<png_bytep> rows(h);
+    rgba.resize((size_t)w * h * 4);
+    rows.resize(h);
     for (png_uint_32 y = 0; y < h; y++) rows[y] = rgba.data() + (size_t)y * w * 4;
     png_read_image(png, rows.data());
     png_destroy_read_struct(&png, &info, nullptr);
@@ -105,9 +126,15 @@ bool decode_png_mem(const uint8_t* data, size_t size, RgbImage& out) {
 
 bool decode_jpeg_mem(const uint8_t* data, size_t size, RgbImage& out) {
     if (size < 3 || data[0] != 0xFF || data[1] != 0xD8) return false;
-    jpeg_decompress_struct cinfo;
-    jpeg_error_mgr jerr;
-    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_decompress_struct cinfo{};
+    SafeJpegErrorMgr jerr{};
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = safe_jpeg_error_exit;
+    if (setjmp(jerr.setjmp_buffer)) {
+        jpeg_destroy_decompress(&cinfo);
+        out = RgbImage{};
+        return false;
+    }
     jpeg_create_decompress(&cinfo);
     jpeg_mem_src(&cinfo, const_cast<unsigned char*>(data), (unsigned long)size);
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
@@ -116,6 +143,12 @@ bool decode_jpeg_mem(const uint8_t* data, size_t size, RgbImage& out) {
     }
     cinfo.out_color_space = JCS_RGB;
     jpeg_start_decompress(&cinfo);
+    if (cinfo.output_width == 0 || cinfo.output_height == 0 ||
+        cinfo.output_width > kMaxImageDim || cinfo.output_height > kMaxImageDim ||
+        (uint64_t)cinfo.output_width * cinfo.output_height > kMaxImagePixels) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
     out.width = (int)cinfo.output_width;
     out.height = (int)cinfo.output_height;
     out.rgb.resize((size_t)out.width * out.height * 3);
@@ -132,6 +165,10 @@ bool decode_webp_mem(const uint8_t* data, size_t size, RgbImage& out) {
     if (size < 12 || std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "WEBP", 4) != 0)
         return false;
     int w = 0, h = 0;
+    if (!WebPGetInfo(data, size, &w, &h) || w <= 0 || h <= 0 ||
+        (uint64_t)w > kMaxImageDim || (uint64_t)h > kMaxImageDim ||
+        (uint64_t)w * (uint64_t)h > kMaxImagePixels)
+        return false;
     uint8_t* rgba = WebPDecodeRGBA(data, size, &w, &h);
     if (!rgba || w <= 0 || h <= 0) {
         if (rgba) WebPFree(rgba);
@@ -291,6 +328,9 @@ bool encode_rgb_png_memory(const RgbImage& img, std::vector<uint8_t>& out_png) {
         png_destroy_write_struct(&png, nullptr);
         return false;
     }
+    std::vector<png_const_bytep> rows(img.height);
+    for (int y = 0; y < img.height; y++)
+        rows[y] = img.rgb.data() + (size_t)y * img.width * 3;
     if (setjmp(png_jmpbuf(png))) {
         png_destroy_write_struct(&png, &info);
         return false;
@@ -300,9 +340,6 @@ bool encode_rgb_png_memory(const RgbImage& img, std::vector<uint8_t>& out_png) {
     png_set_IHDR(png, info, img.width, img.height, 8, PNG_COLOR_TYPE_RGB,
                  PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png, info);
-    std::vector<png_const_bytep> rows(img.height);
-    for (int y = 0; y < img.height; y++)
-        rows[y] = img.rgb.data() + (size_t)y * img.width * 3;
     png_write_image(png, const_cast<png_bytepp>(rows.data()));
     png_write_end(png, nullptr);
     png_destroy_write_struct(&png, &info);
@@ -316,9 +353,15 @@ bool save_rgb_image(const std::string& path, const RgbImage& img) {
     if (ext == "jpg" || ext == "jpeg") {
         FILE* fp = std::fopen(path.c_str(), "wb");
         if (!fp) return false;
-        jpeg_compress_struct cinfo;
-        jpeg_error_mgr jerr;
-        cinfo.err = jpeg_std_error(&jerr);
+        jpeg_compress_struct cinfo{};
+        SafeJpegErrorMgr jerr{};
+        cinfo.err = jpeg_std_error(&jerr.pub);
+        jerr.pub.error_exit = safe_jpeg_error_exit;
+        if (setjmp(jerr.setjmp_buffer)) {
+            jpeg_destroy_compress(&cinfo);
+            std::fclose(fp);
+            return false;
+        }
         jpeg_create_compress(&cinfo);
         jpeg_stdio_dest(&cinfo, fp);
         cinfo.image_width = img.width;

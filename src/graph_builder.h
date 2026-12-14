@@ -184,6 +184,7 @@ private:
     void push_u32(uint32_t val);
     void push_f32(float val);
     void push_f32_vec(const std::vector<float>& vals);
+    void push_bf16_vec(const std::vector<float>& vals);
     void push_tensor_type0(const SafetensorsFile& st, const TensorInfo& info, bool dontneed = true);
     void push_tensor_f32(const SafetensorsFile& st, const TensorInfo& info, bool dontneed = false);
 

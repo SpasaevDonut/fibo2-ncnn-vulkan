@@ -8,10 +8,14 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace fibo2 {
+
+class Qwen3VLTokenizer;
 
 struct GenerateParams {
     std::string prompt;
@@ -67,6 +71,7 @@ struct GenerateResult {
 class Fibo2Pipeline {
 public:
     Fibo2Pipeline(const ModelPaths& paths, const RuntimeConfig& cfg);
+    ~Fibo2Pipeline();
 
     bool is_turbo_model() const;
 
@@ -79,6 +84,8 @@ public:
 private:
     ModelPaths paths_;
     RuntimeConfig cfg_;
+    mutable std::mutex tok_mu_;
+    mutable std::unique_ptr<Qwen3VLTokenizer> tokenizer_;
 };
 
 } // namespace fibo2

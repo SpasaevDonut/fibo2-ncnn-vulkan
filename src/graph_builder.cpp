@@ -162,6 +162,18 @@ void GraphBuilder::push_f32_vec(const std::vector<float>& vals) {
     chunks_.push_back(std::move(c));
 }
 
+void GraphBuilder::push_bf16_vec(const std::vector<float>& vals) {
+    WeightChunk c;
+    c.kind = WeightChunk::Kind::OwnedBytes;
+    const size_t raw_bytes = vals.size() * sizeof(uint16_t);
+    const size_t padded = (raw_bytes + 3) & ~size_t(3);
+    c.owned_bytes.assign(padded, 0);
+    uint16_t* dst = reinterpret_cast<uint16_t*>(c.owned_bytes.data());
+    for (size_t i = 0; i < vals.size(); i++)
+        dst[i] = f32_to_bf16(vals[i]);
+    chunks_.push_back(std::move(c));
+}
+
 void GraphBuilder::push_tensor_type0(const SafetensorsFile& st, const TensorInfo& info, bool dontneed) {
     if (info.dtype == TensorDType::I8) {
         push_u32(0x000D4B38u);
@@ -261,15 +273,15 @@ bool GraphBuilder::add_linear(const std::string& in_blob, const std::string& out
         std::ostringstream psa;
         psa << "3=1 5=1 8=" << lora_rank << " 9=" << K << " 12=1";
         add_layer_line("Gemm", next_layer("lora_a"), {in_blob}, {h_lora}, psa.str());
-        push_u32(0x00000000u);
-        push_f32_vec(lora_A);
+        push_u32(0x01348B83u); // BF16 weights (half RAM & VRAM, exact for BF16 LoRAs)
+        push_bf16_vec(lora_A);
 
         std::string d_lora = next_blob("lb");
         std::ostringstream psb;
         psb << "3=1 5=1 8=" << N << " 9=" << lora_rank << " 12=1";
         add_layer_line("Gemm", next_layer("lora_b"), {h_lora}, {d_lora}, psb.str());
-        push_u32(0x00000000u);
-        push_f32_vec(lora_B);
+        push_u32(0x01348B83u);
+        push_bf16_vec(lora_B);
 
         add_binaryop(base_out, d_lora, out_blob, 0);
     };

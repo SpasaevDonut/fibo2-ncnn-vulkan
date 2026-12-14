@@ -13,6 +13,7 @@
 #endif
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -103,7 +104,8 @@ public:
                  ncnn::Mat& out_velocity,
                  const std::function<void(int done_blocks, int total_blocks)>& block_cb = nullptr,
                  std::string* error = nullptr,
-                 Fibo2RefKVCache* ref_kv_cache = nullptr) const;
+                 Fibo2RefKVCache* ref_kv_cache = nullptr,
+                 const std::atomic<bool>* cancel_flag = nullptr) const;
 
     bool is_loaded() const { return loaded_; }
     int vram_blocks() const { return vram_blocks_; }
@@ -116,6 +118,7 @@ private:
     int gpu_id_ = 0;
     int vram_blocks_ = 0;
     int host_blocks_ = 0;
+    bool stream_in_host_ = false;
 
     SafetensorsFile st_; // kept open for zero-copy streaming of overflow blocks
 

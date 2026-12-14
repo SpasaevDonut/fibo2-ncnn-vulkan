@@ -556,23 +556,26 @@ bool encode_fibo2_conditions(const std::string& te_safetensors_path,
         for (size_t i = 0; i < edit_images.size(); i++) {
             ncnn::Mat patch_m, pos_m, cos_m, sin_m;
             prepare_vision_inputs(edit_images[i], pos_table, patch_m, pos_m, cos_m, sin_m);
-
-            ncnn::Extractor ex = vnet.create_extractor();
-            if (ex.input("in_patch", patch_m) != 0 ||
-                ex.input("in_pos", pos_m) != 0 ||
-                ex.input("in_cos", cos_m) != 0 ||
-                ex.input("in_sin", sin_m) != 0) {
-                if (error) *error = "vision encoder input failed";
-                return false;
-            }
             vis_feats[i].merged_tokens = edit_images[i].merged_tokens;
-            if (ex.extract("out_merged", vis_feats[i].merged) != 0 ||
-                ex.extract("out_deep0", vis_feats[i].deepstack[0]) != 0 ||
-                ex.extract("out_deep1", vis_feats[i].deepstack[1]) != 0 ||
-                ex.extract("out_deep2", vis_feats[i].deepstack[2]) != 0) {
-                if (error) *error = "vision encoder extract failed";
-                return false;
+            {
+                ncnn::Extractor ex = vnet.create_extractor();
+                if (ex.input("in_patch", patch_m) != 0 ||
+                    ex.input("in_pos", pos_m) != 0 ||
+                    ex.input("in_cos", cos_m) != 0 ||
+                    ex.input("in_sin", sin_m) != 0) {
+                    if (error) *error = "vision encoder input failed";
+                    return false;
+                }
+                if (ex.extract("out_merged", vis_feats[i].merged) != 0 ||
+                    ex.extract("out_deep0", vis_feats[i].deepstack[0]) != 0 ||
+                    ex.extract("out_deep1", vis_feats[i].deepstack[1]) != 0 ||
+                    ex.extract("out_deep2", vis_feats[i].deepstack[2]) != 0) {
+                    if (error) *error = "vision encoder extract failed";
+                    return false;
+                }
             }
+            if (edit_images.size() > 1)
+                vk_allocs.clear();
         }
         // vnet goes out of scope here, releasing VRAM before loading LLM!
         if (vision_ms) *vision_ms = ms_since(t0);
@@ -606,7 +609,7 @@ bool encode_fibo2_conditions(const std::string& te_safetensors_path,
         uint64_t est_bytes = (probe && probe->dtype == TensorDType::I8)
             ? 3700ull * 1024 * 1024 : 7400ull * 1024 * 1024;
         uint64_t budget = query_gpu_budget(config);
-        uint64_t reserve = 768ull * 1024 * 1024;
+        uint64_t reserve = (768ull + (uint64_t)pos_ids.size() / 2) * 1024ull * 1024ull;
         if (est_bytes + reserve > budget)
             te_host = true;
         fprintf(stderr, "text_encoder: weights=%s (est=%llu MB, budget=%llu MB)\n",

@@ -55,6 +55,8 @@ bool check_cancelled(const std::atomic<bool>* cancel_flag, std::string* error) {
 Fibo2Pipeline::Fibo2Pipeline(const ModelPaths& paths, const RuntimeConfig& cfg)
     : paths_(paths), cfg_(cfg) {}
 
+Fibo2Pipeline::~Fibo2Pipeline() = default;
+
 bool Fibo2Pipeline::is_turbo_model() const {
     std::string lower;
     lower.reserve(paths_.dit_path.size());
@@ -129,14 +131,21 @@ bool Fibo2Pipeline::generate(const GenerateParams& params,
     emit_progress("text_encode", is_edit ? "Encoding prompt + reference image(s) with Qwen3-VL..." : "Encoding prompt with Qwen3-VL...", 0.03f);
     const auto t_te0 = Clock::now();
 
-    Qwen3VLTokenizer tok;
-    if (!tok.load(paths_.tokenizer_vocab, paths_.tokenizer_merges, error))
-        return false;
+    // Lazy-load and reuse tokenizer across generations (avoids re-parsing 151K vocab + 167K merges)
+    {
+        std::lock_guard<std::mutex> lk(tok_mu_);
+        if (!tokenizer_) {
+            std::unique_ptr<Qwen3VLTokenizer> t(new Qwen3VLTokenizer());
+            if (!t->load(paths_.tokenizer_vocab, paths_.tokenizer_merges, error))
+                return false;
+            tokenizer_ = std::move(t);
+        }
+    }
 
-    const std::vector<int> pos_ids = tokenize_fibo2_positive(tok, params.prompt, edit_images);
+    const std::vector<int> pos_ids = tokenize_fibo2_positive(*tokenizer_, params.prompt, edit_images);
     std::vector<int> neg_ids;
     if (use_cfg)
-        neg_ids = tokenize_fibo2_negative(tok, params.negative_prompt);
+        neg_ids = tokenize_fibo2_negative(*tokenizer_, params.negative_prompt);
 
     Fibo2TextCond pos_tc, neg_tc;
     if (!encode_fibo2_conditions(paths_.te_path, cfg_, pos_ids, edit_images, pos_tc,
@@ -164,6 +173,8 @@ bool Fibo2Pipeline::generate(const GenerateParams& params,
             return false;
         out.timings.vae_encode_ms = elapsed_ms(t_ve0);
     }
+    // Free prepared RGB reference copies now that vision + VAE latents are encoded
+    std::vector<PreparedEditImage>().swap(edit_images);
 
     // ------------------------------------------------------------------------
     // Stage 3: Load LoRA Stack (if any) + DiT Perceiver & Cross-Attention KV Precomputation
@@ -214,6 +225,10 @@ bool Fibo2Pipeline::generate(const GenerateParams& params,
         Fibo2DiT dit;
         if (!dit.load(paths_.dit_path, cfg_, max_seq_len, lora_ptr, error))
             return false;
+        // Free CPU FP32 LoRA tables immediately now that DiT graphs/chunks are built
+        lora_stack.clear();
+        lora_ptr = nullptr;
+        trim_host_memory();
         out.vram_blocks = dit.vram_blocks();
         out.host_blocks = dit.host_blocks();
         out.timings.dit_load_ms = elapsed_ms(t_load0);
@@ -253,7 +268,7 @@ bool Fibo2Pipeline::generate(const GenerateParams& params,
 
                 ncnn::Mat v_pos;
                 if (!dit.forward(lat, sigma, dit_conds[0], ref_latents, v_pos, make_blk_cb(pass_done), error,
-                                 enable_kv ? &kv_pos : nullptr))
+                                 enable_kv ? &kv_pos : nullptr, cancel_flag))
                     return false;
                 pass_done++;
 
@@ -261,7 +276,7 @@ bool Fibo2Pipeline::generate(const GenerateParams& params,
                     if (check_cancelled(cancel_flag, error)) return false;
                     ncnn::Mat v_neg;
                     if (!dit.forward(lat, sigma, dit_conds[1], ref_latents, v_neg, make_blk_cb(pass_done), error,
-                                     enable_kv ? &kv_neg : nullptr))
+                                     enable_kv ? &kv_neg : nullptr, cancel_flag))
                         return false;
                     pass_done++;
 

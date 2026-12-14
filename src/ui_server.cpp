@@ -143,6 +143,10 @@ bool read_http_request(int fd, HttpRequest& req) {
     tv.tv_sec = 30;
     tv.tv_usec = 0;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct timeval stv;
+    stv.tv_sec = 15;
+    stv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 
     std::string raw;
     raw.reserve(4096);
@@ -238,6 +242,8 @@ struct StudioState {
     std::mutex mu;
     std::condition_variable cv;
     bool busy = false;
+    std::thread worker;
+    std::atomic<int> active_clients{0};
     std::string current_job_id;
     ProgressEvent last_progress;
     std::atomic<bool> cancel_flag{false};
@@ -246,6 +252,10 @@ struct StudioState {
 
     StudioState(const ModelPaths& p, const RuntimeConfig& r, const UiServerConfig& u)
         : paths(p), rcfg(r), ucfg(u), pipeline(p, r) {}
+
+    ~StudioState() {
+        if (worker.joinable()) worker.join();
+    }
 
     void push_event(const std::string& type, const JsonValue& payload) {
         std::lock_guard<std::mutex> lk(mu);
@@ -602,6 +612,7 @@ void handle_client(int fd, StudioState& state) {
         }
 
         std::string job_id = make_timestamp_id();
+        std::thread prev_worker;
         {
             std::lock_guard<std::mutex> lk(state.mu);
             if (state.busy) {
@@ -615,15 +626,24 @@ void handle_client(int fd, StudioState& state) {
             state.current_job_id = job_id;
             state.cancel_flag.store(false, std::memory_order_relaxed);
             state.last_progress = ProgressEvent{"text_encode", "Starting...", 0, 0, 0, 0, 0.01f};
+            prev_worker = std::move(state.worker);
         }
+        if (prev_worker.joinable())
+            prev_worker.join();
 
         JsonValue ack = JsonValue::make_object();
         ack.set("job_id", JsonValue::make_string(job_id));
         send_json(fd, 200, ack);
         ::close(fd);
 
-        // Launch generation worker thread (detached, serialized by state.busy)
-        std::thread([&state, params = std::move(params), job_id]() mutable {
+        // Launch joinable generation worker thread under mutex so shutdown can never miss it
+        {
+            std::lock_guard<std::mutex> lk(state.mu);
+            if (g_stop_server.load(std::memory_order_relaxed)) {
+                state.busy = false;
+                return;
+            }
+            state.worker = std::thread([&state, params = std::move(params), job_id]() mutable {
             std::error_code ec;
             fs::create_directories(state.ucfg.output_dir, ec);
 
@@ -732,7 +752,8 @@ void handle_client(int fd, StudioState& state) {
                 }
                 state.push_event(was_cancelled ? "cancelled" : "error", ev);
             }
-        }).detach();
+        });
+        }
         return;
     }
 
@@ -796,7 +817,11 @@ int run_ui_server(const ModelPaths& paths,
         socklen_t clen = sizeof(caddr);
         int cfd = ::accept(server_fd, reinterpret_cast<sockaddr*>(&caddr), &clen);
         if (cfd < 0) continue;
-        std::thread([cfd, &state]() { handle_client(cfd, state); }).detach();
+        state.active_clients.fetch_add(1, std::memory_order_relaxed);
+        std::thread([cfd, &state]() {
+            handle_client(cfd, state);
+            state.active_clients.fetch_sub(1, std::memory_order_relaxed);
+        }).detach();
     }
 
     fprintf(stderr, "\nShutting down Fibo 2.0 Studio UI...\n");
@@ -804,14 +829,19 @@ int run_ui_server(const ModelPaths& paths,
     state.cv.notify_all();
     ::close(server_fd);
 
-    // Wait briefly if a job is finishing teardown so Vulkan isn't destroyed mid-step
-    for (int i = 0; i < 40; i++) {
-        {
-            std::lock_guard<std::mutex> lk(state.mu);
-            if (!state.busy) break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // Join active generation worker cleanly so Vulkan resources are fully released
+    // before main() calls ncnn::destroy_gpu_instance().
+    std::thread final_worker;
+    {
+        std::lock_guard<std::mutex> lk(state.mu);
+        final_worker = std::move(state.worker);
     }
+    if (final_worker.joinable())
+        final_worker.join();
+
+    // Wait briefly for SSE / HTTP handler threads to exit after cv.notify_all()
+    for (int i = 0; i < 50 && state.active_clients.load(std::memory_order_relaxed) > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     return 0;
 }
 

@@ -269,7 +269,7 @@ std::string Qwen3VLTokenizer::pair_key(const std::string& a, const std::string& 
     return k;
 }
 
-const std::vector<std::string>& Qwen3VLTokenizer::bpe_cached(const std::string& piece) const {
+std::vector<std::string> Qwen3VLTokenizer::bpe_cached(const std::string& piece) const {
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         auto it = bpe_cache_.find(piece);
@@ -277,6 +277,8 @@ const std::vector<std::string>& Qwen3VLTokenizer::bpe_cached(const std::string& 
     }
     auto toks = bpe_piece(piece);
     std::lock_guard<std::mutex> lk(cache_mu_);
+    if (bpe_cache_.size() >= 16384)
+        bpe_cache_.clear();
     return bpe_cache_.emplace(piece, std::move(toks)).first->second;
 }
 

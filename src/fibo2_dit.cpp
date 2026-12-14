@@ -615,6 +615,7 @@ void Fibo2DiT::unload() {
     loaded_ = false;
     vram_blocks_ = 0;
     host_blocks_ = 0;
+    stream_in_host_ = false;
     trim_host_memory();
 }
 
@@ -773,8 +774,11 @@ bool Fibo2DiT::load(const std::string& dit_path, const RuntimeConfig& cfg, int m
     const double kv_headroom_mb = (max_seq_len > 5000) ? 0.16 * (double)(max_seq_len - 4096) : 0.0;
     const double base_headroom_mb = 1100.0 + 0.14 * (double)std::max(max_seq_len, 4096) + kv_headroom_mb;
     const bool needs_streaming = use_vulkan_ && (cfg.low_vram == 1 || (cfg.low_vram == -1 && budget_mb < base_headroom_mb + 8500.0));
+    // Fall back to host-memory weights for streamed blocks only on extreme sequences (e.g. 5+ 1024px refs)
+    // where activation headroom alone leaves < 200 MB VRAM.
+    stream_in_host_ = use_vulkan_ && (cfg.low_vram == 1 || (cfg.low_vram == -1 && budget_mb < base_headroom_mb + 200.0));
     // Reserve ~450 MB VRAM window for 2x 1-block async ping-pong streaming (~330 MB + margin)
-    const double headroom_mb = base_headroom_mb + (needs_streaming ? 450.0 : 0.0);
+    const double headroom_mb = base_headroom_mb + (needs_streaming && !stream_in_host_ ? 450.0 : 0.0);
 
     double vram_weight_budget_mb = 0.0;
     if (use_vulkan_) {
@@ -963,7 +967,16 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
                        ncnn::Mat& out_velocity,
                        const std::function<void(int, int)>& block_cb,
                        std::string* error,
-                       Fibo2RefKVCache* ref_kv_cache) const {
+                       Fibo2RefKVCache* ref_kv_cache,
+                       const std::atomic<bool>* cancel_flag) const {
+    auto is_cancelled = [&]() -> bool {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            if (error) *error = "Generation cancelled";
+            return true;
+        }
+        return false;
+    };
+    if (is_cancelled()) return false;
     if (!loaded_) {
         if (error) *error = "Fibo2DiT: model not loaded";
         return false;
@@ -1210,6 +1223,19 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
         using Clk = std::chrono::steady_clock;
         double res_run_ms = 0.0, st_load_ms = 0.0, st_run_ms = 0.0;
 
+        // Ensure step allocators are always cleared on exit (after VkMats below are destroyed),
+        // even on cancellation or error!
+        struct StepAllocGuard {
+            ncnn::VkBlobAllocator* blob;
+            ncnn::VkBlobAllocator* handoff;
+            ncnn::VkStagingAllocator* staging;
+            ~StepAllocGuard() {
+                if (blob) blob->clear();
+                if (handoff) handoff->clear();
+                if (staging) staging->clear();
+            }
+        } step_guard{shared_blob_vkalloc_.get(), handoff_vkalloc_.get(), shared_staging_vkalloc_.get()};
+
         // Pre-upload all step-constant inputs ONCE into handoff_vkalloc_ (elempack=1)!
         ncnn::VkMat x_vk, cos_vk, sin_vk, adaln_vk, split_vk, dummy_vk, rmarker_vk;
         std::array<ncnn::VkMat, 5> ck_vk, cv_vk;
@@ -1276,7 +1302,7 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
             const auto& target_cn = chunks_[target_ci];
             prefetch.th = std::thread([this, &prefetch, &bg_staging_alloc, &target_cn, evict_streamed]() {
                 std::unique_ptr<ncnn::Net> net(new ncnn::Net);
-                net->opt = make_ncnn_option(cfg_, false);
+                net->opt = make_ncnn_option(cfg_, stream_in_host_);
                 net->set_vulkan_device(gpu_id_);
                 net->opt.pipeline_cache = shared_pipeline_cache_.get();
                 // Do NOT touch shared_blob_vkalloc_ on bg thread; assigned after join!
@@ -1294,6 +1320,7 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
         };
 
         for (size_t ci = 0; ci < chunks_.size(); ci++) {
+            if (is_cancelled()) return false;
             const auto& cn = chunks_[ci];
             const bool is_last = (ci + 1 == chunks_.size());
             const bool next_is_streamed = (!is_last && chunks_[ci + 1].streamed);
@@ -1314,7 +1341,7 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
                     stream_net->opt.staging_vkallocator = shared_staging_vkalloc_.get();
                 } else {
                     stream_net.reset(new ncnn::Net);
-                    stream_net->opt = make_ncnn_option(cfg_, false);
+                    stream_net->opt = make_ncnn_option(cfg_, stream_in_host_);
                     stream_net->set_vulkan_device(gpu_id_);
                     stream_net->opt.pipeline_cache = shared_pipeline_cache_.get();
                     stream_net->opt.blob_vkallocator = shared_blob_vkalloc_.get();
@@ -1463,6 +1490,7 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
     {
         ncnn::Mat cur = joint_mat;
         for (size_t ci = 0; ci < chunks_.size(); ci++) {
+            if (is_cancelled()) return false;
             const auto& cn = chunks_[ci];
             const int num_blks = cn.end_layer - cn.start_layer;
             std::vector<ncnn::Mat> lk_cpu(reuse_kv ? num_blks : 0), lv_cpu(reuse_kv ? num_blks : 0);
@@ -1514,6 +1542,7 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
         final_x = cur;
     }
 
+    if (is_cancelled()) return false;
     if (capture_kv)
         ref_kv_cache->valid = true;
 

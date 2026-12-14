@@ -44,6 +44,11 @@ public:
               const std::string& lora_dir,
               std::string* error = nullptr);
 
+    void clear() {
+        adapters_.clear();
+        total_matched_pairs_ = 0;
+        total_unmatched_pairs_ = 0;
+    }
     bool empty() const { return adapters_.empty(); }
     int total_matched_pairs() const { return total_matched_pairs_; }
     int total_unmatched_pairs() const { return total_unmatched_pairs_; }
