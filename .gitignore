@@ -1,0 +1,27 @@
+# Build artifacts
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+*.so
+
+# Generated images and model weights
+outputs/
+models/
+*.safetensors
+*.bin
+*.param
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# IDE / OS
+.vscode/
+.idea/
+.cache/
+*.swp
+*~
+.DS_Store

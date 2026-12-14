@@ -1,0 +1,1665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fibo 2.0 Studio — ncnn + Vulkan</title>
+<style>
+:root {
+  --bg: #0b0d10;
+  --panel: #13171d;
+  --panel-2: #191f28;
+  --surface: #202733;
+  --border: #28303e;
+  --border-hi: #3a4659;
+  --text: #e6ebf2;
+  --muted: #8b97a9;
+  --dim: #5d6878;
+  --accent: #f59e0b;
+  --accent-dim: rgba(245, 158, 11, 0.14);
+  --accent-hi: #fbbf24;
+  --ok: #10b981;
+  --ok-dim: rgba(16, 185, 129, 0.15);
+  --err: #ef4444;
+  --err-dim: rgba(239, 68, 68, 0.15);
+  --radius: 8px;
+  --font: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%; overflow: hidden;
+  background: var(--bg); color: var(--text); font-family: var(--font); font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, textarea, select {
+  font-family: inherit; font-size: inherit; color: var(--text);
+}
+kbd {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 5px;
+  font-family: var(--mono); font-size: 10px; font-weight: 600; line-height: 1;
+  color: var(--muted); background: rgba(255,255,255,0.05);
+  border: 1px solid var(--border-hi); border-radius: 4px;
+  box-shadow: inset 0 -1px 0 rgba(0,0,0,0.45);
+  user-select: none;
+}
+
+/* App Shell */
+.app {
+  display: grid;
+  grid-template-rows: 46px 1fr;
+  height: 100vh;
+}
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  gap: 12px;
+}
+.brand {
+  display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: 0.01em;
+}
+.brand-dot {
+  width: 9px; height: 9px; border-radius: 50%; background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+}
+.brand-sub {
+  font-family: var(--mono); font-size: 11px; color: var(--muted); font-weight: 500;
+  padding: 2px 7px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--border);
+}
+.mode-tabs {
+  display: inline-flex; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 7px; padding: 3px; gap: 3px;
+}
+.mode-tab {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 5px 13px; border-radius: 5px; border: 0; background: transparent;
+  color: var(--muted); font-weight: 600; cursor: pointer; transition: 120ms ease;
+}
+.mode-tab:hover { color: var(--text); }
+.mode-tab.active {
+  background: var(--surface); color: var(--text);
+  box-shadow: 0 1px 3px rgba(0,0,0,0.35);
+}
+.mode-tab.active kbd { color: var(--accent-hi); border-color: rgba(245,158,11,0.45); }
+.top-right {
+  display: flex; align-items: center; gap: 10px;
+}
+.hw-pill {
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  display: flex; align-items: center; gap: 7px;
+  padding: 4px 9px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+}
+.hw-pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+.hw-pill.busy .dot { background: var(--accent); animation: pulse 1s infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+.icon-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--panel-2); color: var(--text); cursor: pointer; transition: 120ms ease;
+}
+.icon-btn:hover { border-color: var(--border-hi); background: var(--surface); }
+.icon-btn.active { border-color: var(--accent); background: var(--accent-dim); color: var(--accent-hi); }
+.icon-btn.danger:hover { border-color: var(--err); background: var(--err-dim); color: #fca5a5; }
+.icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Workspace Grid */
+.workspace {
+  display: grid;
+  grid-template-columns: 380px 1fr;
+  min-height: 0;
+}
+
+/* Left Control Rail */
+.sidebar {
+  display: flex; flex-direction: column; min-height: 0;
+  background: var(--panel); border-right: 1px solid var(--border);
+}
+.sidebar-scroll {
+  flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px;
+}
+.sidebar-scroll::-webkit-scrollbar { width: 6px; }
+.sidebar-scroll::-webkit-scrollbar-thumb { background: var(--border-hi); border-radius: 3px; }
+.section {
+  display: flex; flex-direction: column; gap: 7px;
+}
+.sec-head {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+}
+.sec-actions { display: flex; align-items: center; gap: 5px; }
+.mini-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px; font-size: 11px; font-weight: 500; text-transform: none; letter-spacing: 0;
+  border-radius: 4px; border: 1px solid var(--border); background: var(--panel-2);
+  color: var(--muted); cursor: pointer;
+}
+.mini-btn:hover { color: var(--text); border-color: var(--border-hi); }
+
+textarea.prompt-box {
+  width: 100%; min-height: 112px; max-height: 260px; resize: vertical;
+  padding: 10px 11px; border-radius: var(--radius);
+  border: 1px solid var(--border); background: var(--bg);
+  color: var(--text); line-height: 1.45; outline: none; transition: border-color 120ms ease;
+}
+textarea.prompt-box:focus { border-color: var(--accent); }
+textarea.prompt-box.json-mode { font-family: var(--mono); font-size: 11.5px; }
+
+/* Reference Images Tray (Edit Mode) */
+.ref-dropzone {
+  border: 1.5px dashed var(--border-hi); border-radius: var(--radius);
+  background: var(--bg); padding: 10px;
+  display: flex; flex-direction: column; gap: 8px; transition: 120ms ease;
+}
+.ref-dropzone.dragover {
+  border-color: var(--accent); background: var(--accent-dim);
+}
+.ref-empty {
+  text-align: center; padding: 12px 6px; color: var(--muted); cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+}
+.ref-empty strong { color: var(--text); font-weight: 600; }
+.ref-grid {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px;
+}
+.ref-card {
+  position: relative; aspect-ratio: 1; border-radius: 6px; overflow: hidden;
+  border: 1px solid var(--border-hi); background: var(--panel-2);
+}
+.ref-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ref-tag {
+  position: absolute; left: 4px; bottom: 4px;
+  padding: 2px 5px; border-radius: 4px; font-family: var(--mono); font-size: 10px; font-weight: 700;
+  background: rgba(11,13,16,0.85); color: var(--accent-hi); border: 1px solid rgba(245,158,11,0.5);
+  cursor: pointer;
+}
+.ref-tag:hover { background: var(--accent); color: #0b0d10; }
+.ref-del {
+  position: absolute; right: 4px; top: 4px; width: 20px; height: 20px;
+  border-radius: 50%; border: 0; background: rgba(11,13,16,0.82); color: #fca5a5;
+  cursor: pointer; font-weight: 700; display: flex; align-items: center; justify-content: center;
+}
+.ref-del:hover { background: var(--err); color: #fff; }
+.ref-add-tile {
+  aspect-ratio: 1; border-radius: 6px; border: 1px dashed var(--border-hi);
+  background: transparent; color: var(--muted); cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 11px;
+}
+.ref-add-tile:hover { border-color: var(--accent); color: var(--accent-hi); }
+
+/* Multi-Select LoRA Dropdown */
+.lora-wrap { position: relative; display: flex; flex-direction: column; gap: 7px; }
+.lora-trigger {
+  width: 100%; min-height: 34px; padding: 6px 10px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  cursor: pointer; text-align: left; transition: 120ms ease;
+}
+.lora-trigger:hover { border-color: var(--border-hi); }
+.lora-trigger.open { border-color: var(--accent); }
+.lora-trigger-text {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted);
+}
+.lora-trigger-text.has-items { color: var(--accent-hi); font-weight: 600; }
+.lora-menu {
+  display: none; flex-direction: column; gap: 6px;
+  background: var(--panel-2); border: 1px solid var(--border-hi); border-radius: 8px;
+  padding: 8px; box-shadow: 0 12px 32px rgba(0,0,0,0.6);
+  max-height: 240px; overflow: hidden;
+}
+.lora-menu.open { display: flex; }
+.lora-search {
+  width: 100%; height: 28px; padding: 0 8px; border-radius: 5px;
+  border: 1px solid var(--border); background: var(--bg); font-size: 12px; outline: none;
+}
+.lora-search:focus { border-color: var(--accent); }
+.lora-list {
+  overflow-y: auto; display: flex; flex-direction: column; gap: 3px; max-height: 160px;
+}
+.lora-list::-webkit-scrollbar { width: 5px; }
+.lora-list::-webkit-scrollbar-thumb { background: var(--border-hi); border-radius: 3px; }
+.lora-option {
+  display: flex; align-items: center; gap: 8px; padding: 6px 7px; border-radius: 5px;
+  cursor: pointer; border: 1px solid transparent; transition: 100ms ease;
+}
+.lora-option:hover { background: var(--surface); }
+.lora-option.selected { background: var(--accent-dim); border-color: rgba(245,158,11,0.35); }
+.lora-option.incompat { opacity: 0.45; cursor: not-allowed; }
+.lora-option input[type="checkbox"] { accent-color: var(--accent); margin: 0; cursor: pointer; }
+.lora-opt-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.lora-opt-name { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lora-opt-meta { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+.lora-dir-foot {
+  font-family: var(--mono); font-size: 10px; color: var(--dim);
+  padding-top: 5px; border-top: 1px solid var(--border);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.lora-active-list { display: flex; flex-direction: column; gap: 6px; }
+.lora-chip {
+  display: flex; flex-direction: column; gap: 5px;
+  padding: 7px 9px; border-radius: 6px;
+  background: var(--bg); border: 1px solid rgba(245,158,11,0.35);
+}
+.lora-chip-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.lora-chip-name {
+  font-weight: 600; font-size: 12px; color: var(--accent-hi);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.lora-chip-rm {
+  background: transparent; border: 0; color: var(--muted); cursor: pointer;
+  font-size: 14px; line-height: 1; padding: 0 3px;
+}
+.lora-chip-rm:hover { color: #fca5a5; }
+.lora-chip-ctrl {
+  display: flex; align-items: center; gap: 8px;
+}
+.lora-chip-ctrl input[type="range"] {
+  flex: 1; accent-color: var(--accent); cursor: pointer; margin: 0;
+}
+.lora-chip-ctrl input[type="number"] {
+  width: 58px; height: 24px; padding: 0 5px; border-radius: 4px;
+  border: 1px solid var(--border); background: var(--panel); font-family: var(--mono); font-size: 11px;
+}
+
+/* Aspect Ratio Presets */
+.aspect-grid {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px;
+}
+.aspect-btn {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--muted); cursor: pointer; font-size: 11.5px;
+  transition: 120ms ease;
+}
+.aspect-btn:hover { border-color: var(--border-hi); color: var(--text); }
+.aspect-btn.active { border-color: var(--accent); background: var(--accent-dim); color: var(--accent-hi); }
+.aspect-btn span { font-weight: 600; }
+
+/* Numeric Fields Grid */
+.fields-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.fields-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field label {
+  font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; align-items: center;
+}
+.field input[type="number"], .field input[type="text"], .field select {
+  width: 100%; height: 32px; padding: 0 9px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--bg); outline: none;
+  font-family: var(--mono); font-size: 12px;
+}
+.field input:focus, .field select:focus { border-color: var(--accent); }
+.seed-row {
+  display: flex; gap: 5px; align-items: center;
+}
+.seed-row input { flex: 1; }
+.seed-row .icon-btn { height: 32px; padding: 0 8px; }
+
+details.adv-box {
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel-2);
+}
+details.adv-box summary {
+  padding: 8px 10px; cursor: pointer; font-size: 11.5px; font-weight: 600; color: var(--muted);
+  user-select: none; list-style: none; display: flex; align-items: center; justify-content: space-between;
+}
+details.adv-box summary::-webkit-details-marker { display: none; }
+details.adv-box[open] summary { border-bottom: 1px solid var(--border); color: var(--text); }
+.adv-inner { padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+
+/* Primary Run Footer */
+.sidebar-footer {
+  padding: 12px 14px; border-top: 1px solid var(--border); background: var(--panel);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.run-row { display: flex; gap: 8px; }
+.run-btn {
+  flex: 1; height: 40px; border-radius: 8px; border: 0;
+  background: linear-gradient(180deg, #fbbf24, #d97706);
+  color: #0b0d10; font-weight: 700; font-size: 13.5px; cursor: pointer;
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  box-shadow: 0 2px 12px rgba(245, 158, 11, 0.25); transition: 120ms ease;
+}
+.run-btn:hover { filter: brightness(1.06); }
+.run-btn:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
+.run-btn kbd {
+  background: rgba(0,0,0,0.22); color: #0b0d10; border-color: rgba(0,0,0,0.3); box-shadow: none;
+}
+.cancel-btn {
+  height: 40px; padding: 0 14px; border-radius: 8px;
+  border: 1px solid rgba(239,68,68,0.5); background: var(--err-dim); color: #fca5a5;
+  font-weight: 600; cursor: pointer; display: none; align-items: center; gap: 6px;
+}
+.cancel-btn.show { display: inline-flex; }
+
+/* Center Stage + Bottom Filmstrip */
+.main-col {
+  display: grid; grid-template-rows: 1fr auto 98px; min-height: 0; min-width: 0;
+  background: radial-gradient(circle at 50% 45%, #131822 0%, #0b0d10 70%);
+}
+.stage-wrap {
+  position: relative; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+  padding: 18px; min-height: 0;
+}
+.stage-wrap.dragover::after {
+  content: "Drop image(s) to edit";
+  position: absolute; inset: 12px; border: 2px dashed var(--accent); border-radius: 12px;
+  background: rgba(11,13,16,0.78); color: var(--accent-hi);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 18px; font-weight: 700; z-index: 30; pointer-events: none;
+}
+.stage-empty {
+  text-align: center; max-width: 440px; color: var(--muted);
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+}
+.stage-empty h2 { margin: 0; color: var(--text); font-size: 18px; font-weight: 600; }
+.stage-empty p { margin: 0; line-height: 1.5; }
+.hint-row {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px;
+}
+.hint-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 8px; border-radius: 6px; background: var(--panel); border: 1px solid var(--border);
+  font-size: 11.5px; color: var(--muted);
+}
+
+/* Image Viewer + Split Comparator */
+.viewer {
+  position: relative; max-width: 100%; max-height: 100%;
+  display: none; align-items: center; justify-content: center;
+  transform-origin: center center; transition: transform 80ms ease-out;
+  user-select: none;
+}
+.viewer.show { display: flex; }
+.viewer-box {
+  position: relative; border-radius: 8px; overflow: hidden;
+  box-shadow: 0 14px 48px rgba(0,0,0,0.65); border: 1px solid var(--border);
+  line-height: 0; background: #000;
+}
+.viewer-box img.main-img {
+  display: block; max-width: calc(100vw - 420px); max-height: calc(100vh - 220px);
+  width: auto; height: auto; object-fit: contain;
+}
+.compare-overlay {
+  position: absolute; inset: 0; overflow: hidden; display: none; pointer-events: none;
+}
+.compare-overlay.show { display: block; }
+.compare-overlay img {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill;
+}
+.compare-line {
+  position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent-hi);
+  box-shadow: 0 0 10px rgba(0,0,0,0.9); display: none; cursor: ew-resize; z-index: 6;
+}
+.compare-line.show { display: block; }
+.compare-knob {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: 30px; height: 30px; border-radius: 50%;
+  background: var(--accent); color: #0b0d10; font-weight: 800; font-size: 12px;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 2px 10px rgba(0,0,0,0.6);
+}
+.compare-badge {
+  position: absolute; top: 10px; padding: 3px 8px; border-radius: 4px;
+  background: rgba(11,13,16,0.78); border: 1px solid var(--border-hi);
+  font-family: var(--mono); font-size: 10.5px; font-weight: 700; color: var(--text);
+  display: none; z-index: 5; pointer-events: none;
+}
+.compare-badge.show { display: block; }
+.compare-badge.left { left: 10px; color: var(--accent-hi); }
+.compare-badge.right { right: 10px; color: var(--ok); }
+
+/* Progress Overlay Banner */
+.progress-hud {
+  position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
+  width: min(560px, calc(100% - 36px));
+  background: rgba(19, 23, 29, 0.94); backdrop-filter: blur(10px);
+  border: 1px solid var(--border-hi); border-radius: 10px; padding: 11px 14px;
+  box-shadow: 0 10px 32px rgba(0,0,0,0.6);
+  display: none; flex-direction: column; gap: 7px; z-index: 20;
+}
+.progress-hud.show { display: flex; }
+.prog-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-size: 12px;
+}
+.prog-msg { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prog-stat { font-family: var(--mono); font-size: 11.5px; color: var(--accent-hi); flex-shrink: 0; }
+.prog-track {
+  height: 6px; border-radius: 3px; background: var(--bg); overflow: hidden;
+  border: 1px solid var(--border);
+}
+.prog-fill {
+  height: 100%; width: 0%; background: linear-gradient(90deg, #d97706, #fbbf24);
+  transition: width 160ms ease;
+}
+
+/* Action Bar below stage */
+.stage-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 14px; background: var(--panel); border-top: 1px solid var(--border);
+  min-height: 42px;
+}
+.meta-pills {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+}
+.meta-pill {
+  padding: 2px 7px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border);
+}
+.meta-pill.accent { color: var(--accent-hi); border-color: rgba(245,158,11,0.35); }
+.stage-actions {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+
+/* Bottom Filmstrip Gallery */
+.gallery-bar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 14px; background: var(--bg); border-top: 1px solid var(--border);
+  overflow-x: auto; min-width: 0;
+}
+.gallery-bar::-webkit-scrollbar { height: 6px; }
+.gallery-bar::-webkit-scrollbar-thumb { background: var(--border-hi); border-radius: 3px; }
+.gal-empty { color: var(--dim); font-size: 12px; padding-left: 4px; }
+.gal-item {
+  position: relative; flex: 0 0 76px; height: 76px; border-radius: 6px; overflow: hidden;
+  border: 2px solid var(--border); cursor: pointer; background: var(--panel);
+  transition: 100ms ease;
+}
+.gal-item:hover { border-color: var(--border-hi); }
+.gal-item.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
+.gal-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.gal-badge {
+  position: absolute; left: 3px; top: 3px; padding: 1px 4px; border-radius: 3px;
+  font-family: var(--mono); font-size: 9px; font-weight: 700; text-transform: uppercase;
+  background: rgba(11,13,16,0.82); color: var(--ok);
+}
+.gal-badge.edit { color: var(--accent-hi); }
+
+/* Toast */
+.toast {
+  position: fixed; right: 16px; top: 56px; z-index: 50;
+  padding: 9px 13px; border-radius: 7px; border: 1px solid var(--border-hi);
+  background: var(--panel-2); color: var(--text); font-size: 12.5px;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.55); opacity: 0; transform: translateY(-6px);
+  pointer-events: none; transition: 160ms ease;
+}
+.toast.show { opacity: 1; transform: translateY(0); }
+.toast.err { border-color: var(--err); background: #261417; color: #fecaca; }
+
+/* Keybinds Modal */
+.modal-backdrop {
+  position: fixed; inset: 0; background: rgba(6,8,11,0.76); backdrop-filter: blur(4px);
+  display: none; align-items: center; justify-content: center; z-index: 60;
+}
+.modal-backdrop.show { display: flex; }
+.modal {
+  width: min(620px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--border-hi); border-radius: 12px;
+  box-shadow: 0 20px 60px rgba(0,0,0,0.75); padding: 18px 20px;
+}
+.modal-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
+}
+.modal-head h3 { margin: 0; font-size: 15px; }
+.kb-grid {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 10px 22px;
+}
+.kb-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.04); font-size: 12.5px;
+}
+.kb-row span { color: var(--muted); }
+.kb-keys { display: flex; align-items: center; gap: 4px; }
+
+@media (max-width: 920px) {
+  .workspace { grid-template-columns: 310px 1fr; }
+  .kb-grid { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <span>Fibo 2.0 Studio</span>
+      <span class="brand-sub" id="modelBadge">ncnn · Vulkan</span>
+    </div>
+
+    <div class="mode-tabs" role="tablist">
+      <button class="mode-tab active" id="tabGen" onclick="setMode('generate')">
+        Generate <kbd>G</kbd>
+      </button>
+      <button class="mode-tab" id="tabEdit" onclick="setMode('edit')">
+        Edit <kbd>E</kbd>
+      </button>
+    </div>
+
+    <div class="top-right">
+      <div class="hw-pill" id="hwPill">
+        <span class="dot"></span>
+        <span id="hwText">Connecting...</span>
+      </div>
+      <button class="icon-btn" onclick="toggleKeybindModal()" title="Keyboard Shortcuts (?)">
+        Shortcuts <kbd>?</kbd>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <div class="workspace">
+    <!-- Left Control Rail -->
+    <aside class="sidebar">
+      <div class="sidebar-scroll">
+        <!-- Reference Images (Edit Mode) -->
+        <div class="section" id="refSection" style="display:none;">
+          <div class="sec-head">
+            <span>Reference Images (<span id="refCount">0</span>/16)</span>
+            <div class="sec-actions">
+              <button class="mini-btn" onclick="openFilePicker()">Add <kbd>O</kbd></button>
+              <button class="mini-btn" onclick="clearRefs()">Clear</button>
+            </div>
+          </div>
+          <div class="ref-dropzone" id="refDropzone">
+            <div class="ref-empty" id="refEmpty" onclick="openFilePicker()">
+              <strong>Drop images here, click to browse, or press <kbd>Ctrl</kbd>+<kbd>V</kbd></strong>
+              <span>Refer to images in prompt as <code>&lt;image_1&gt;</code>, <code>&lt;image_2&gt;</code>…</span>
+            </div>
+            <div class="ref-grid" id="refGrid" style="display:none;"></div>
+          </div>
+          <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
+        </div>
+
+        <!-- Prompt -->
+        <div class="section">
+          <div class="sec-head">
+            <span id="promptLabel">Prompt</span>
+            <div class="sec-actions">
+              <button class="mini-btn" onclick="insertJsonTemplate()" title="Insert/Format Fibo 2.0 VGL JSON (J)">
+                VGL JSON <kbd>J</kbd>
+              </button>
+              <button class="mini-btn" onclick="focusPrompt()" title="Focus prompt (/)">
+                <kbd>/</kbd>
+              </button>
+            </div>
+          </div>
+          <textarea class="prompt-box" id="promptInput"
+            placeholder="Describe the scene or enter a Fibo 2.0 structured JSON caption..."></textarea>
+        </div>
+
+        <!-- Multi-Select LoRA Picker -->
+        <div class="section">
+          <div class="sec-head">
+            <span>LoRAs (<span id="loraSelCount">0</span>)</span>
+            <div class="sec-actions">
+              <button class="mini-btn" onclick="refreshLoras(true)" title="Rescan loras folder">↻ Refresh</button>
+              <button class="mini-btn" onclick="clearLoras()" title="Clear selected LoRAs">Clear</button>
+            </div>
+          </div>
+          <div class="lora-wrap" id="loraWrap">
+            <button type="button" class="lora-trigger" id="loraTrigger" onclick="toggleLoraMenu()">
+              <span class="lora-trigger-text" id="loraTriggerText">Select LoRAs...</span>
+              <span style="display:inline-flex;align-items:center;gap:5px;"><kbd>A</kbd> ▾</span>
+            </button>
+            <div class="lora-menu" id="loraMenu">
+              <input type="text" class="lora-search" id="loraSearch" placeholder="Filter LoRAs..." oninput="renderLoraMenu()">
+              <div class="lora-list" id="loraList"></div>
+              <div class="lora-dir-foot" id="loraDirFoot">loras/</div>
+            </div>
+            <div class="lora-active-list" id="loraActiveList"></div>
+          </div>
+        </div>
+
+        <!-- Aspect Ratio Presets -->
+        <div class="section">
+          <div class="sec-head">
+            <span>Resolution &amp; Aspect</span>
+            <span style="font-family:var(--mono);font-size:10.5px;color:var(--dim);" id="resReadout">1024×1024</span>
+          </div>
+          <div class="aspect-grid" id="aspectGrid">
+            <button class="aspect-btn" data-w="0" data-h="0" data-key="1" onclick="applyAspect(0,0,this)"><span>Auto</span><kbd>1</kbd></button>
+            <button class="aspect-btn active" data-w="1024" data-h="1024" data-key="2" onclick="applyAspect(1024,1024,this)"><span>1:1</span><kbd>2</kbd></button>
+            <button class="aspect-btn" data-w="1280" data-h="720" data-key="3" onclick="applyAspect(1280,720,this)"><span>16:9</span><kbd>3</kbd></button>
+            <button class="aspect-btn" data-w="720" data-h="1280" data-key="4" onclick="applyAspect(720,1280,this)"><span>9:16</span><kbd>4</kbd></button>
+            <button class="aspect-btn" data-w="1152" data-h="896" data-key="5" onclick="applyAspect(1152,896,this)"><span>4:3</span><kbd>5</kbd></button>
+            <button class="aspect-btn" data-w="1248" data-h="832" data-key="6" onclick="applyAspect(1248,832,this)"><span>3:2</span><kbd>6</kbd></button>
+          </div>
+          <div class="fields-2">
+            <div class="field">
+              <label>Width (0=auto)</label>
+              <input type="number" id="widthInput" min="0" max="2048" step="16" value="1024" oninput="syncCustomRes()">
+            </div>
+            <div class="field">
+              <label>Height (0=auto)</label>
+              <input type="number" id="heightInput" min="0" max="2048" step="16" value="1024" oninput="syncCustomRes()">
+            </div>
+          </div>
+        </div>
+
+        <!-- Core Sampling -->
+        <div class="section">
+          <div class="sec-head"><span>Sampling</span></div>
+          <div class="fields-3">
+            <div class="field">
+              <label>Steps</label>
+              <input type="number" id="stepsInput" min="1" max="100" step="1" value="4">
+            </div>
+            <div class="field">
+              <label>CFG</label>
+              <input type="number" id="cfgInput" min="1" max="15" step="0.5" value="1.0">
+            </div>
+            <div class="field">
+              <label>Batch</label>
+              <input type="number" id="batchInput" min="1" max="4" step="1" value="1">
+            </div>
+          </div>
+          <div class="field">
+            <label>
+              <span>Seed</span>
+              <span id="seedModeLabel" style="font-family:var(--mono);color:var(--accent-hi);">random</span>
+            </label>
+            <div class="seed-row">
+              <input type="text" id="seedInput" placeholder="Random" oninput="onSeedTyped()">
+              <button class="icon-btn" id="seedLockBtn" onclick="toggleSeedLock()" title="Lock / unlock seed (L)">
+                <span id="seedLockIcon">🔓</span> <kbd>L</kbd>
+              </button>
+              <button class="icon-btn" onclick="randomizeSeed()" title="Roll new random seed (R)">
+                🎲 <kbd>R</kbd>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Advanced -->
+        <details class="adv-box">
+          <summary>Advanced (Negative Prompt, Shift, Scheduler) <span>▾</span></summary>
+          <div class="adv-inner">
+            <div class="field">
+              <label>Negative Prompt (active when CFG &gt; 1.0)</label>
+              <textarea class="prompt-box" id="negInput" style="min-height:64px;"
+                placeholder="Leave empty for official Fibo 2.0 null caption..."></textarea>
+            </div>
+            <div class="fields-2">
+              <div class="field">
+                <label>Shift</label>
+                <input type="number" id="shiftInput" min="0.1" max="6.0" step="0.05" value="1.15">
+              </div>
+              <div class="field">
+                <label>Scheduler</label>
+                <select id="schedInput">
+                  <option value="simple" selected>simple (official)</option>
+                  <option value="flux2">flux2 (empirical μ)</option>
+                </select>
+              </div>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-dim);margin-top:8px;cursor:pointer;user-select:none;">
+              <input type="checkbox" id="kvCacheInput" checked style="width:auto;accent-color:var(--accent);">
+              <span>Ref-Image KV Cache (Fast Edit, ~2x speedup)</span>
+            </label>
+          </div>
+        </details>
+      </div>
+
+      <!-- Run / Cancel Footer -->
+      <div class="sidebar-footer">
+        <div class="run-row">
+          <button class="run-btn" id="runBtn" onclick="startGenerate()">
+            <span id="runBtnLabel">Generate</span>
+            <kbd>Ctrl</kbd><kbd>↵</kbd>
+          </button>
+          <button class="cancel-btn" id="cancelBtn" onclick="cancelGenerate()">
+            Stop <kbd>Esc</kbd>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Stage + Actions + Filmstrip -->
+    <main class="main-col">
+      <div class="stage-wrap" id="stageWrap">
+        <div class="stage-empty" id="stageEmpty">
+          <h2>Ready to create with Fibo 2.0</h2>
+          <p>Type a prompt or VGL JSON and press <kbd>Ctrl</kbd>+<kbd>Enter</kbd>, or drop / paste (<kbd>Ctrl</kbd>+<kbd>V</kbd>) any image to jump straight into pixel-aligned editing.</p>
+          <div class="hint-row">
+            <span class="hint-chip"><kbd>/</kbd> Prompt</span>
+            <span class="hint-chip"><kbd>G</kbd> / <kbd>E</kbd> Mode</span>
+            <span class="hint-chip"><kbd>1</kbd>–<kbd>6</kbd> Aspect</span>
+            <span class="hint-chip"><kbd>Space</kbd> Compare</span>
+            <span class="hint-chip"><kbd>S</kbd> Send to Edit</span>
+            <span class="hint-chip"><kbd>?</kbd> All Keys</span>
+          </div>
+        </div>
+
+        <div class="viewer" id="viewer">
+          <div class="viewer-box" id="viewerBox">
+            <img class="main-img" id="mainImg" alt="Output">
+            <div class="compare-overlay" id="compareOverlay">
+              <img id="compareImg" alt="Before">
+            </div>
+            <div class="compare-line" id="compareLine">
+              <div class="compare-knob">⇄</div>
+            </div>
+            <div class="compare-badge left" id="badgeBefore">BEFORE</div>
+            <div class="compare-badge right" id="badgeAfter">AFTER</div>
+          </div>
+        </div>
+
+        <!-- Live Progress HUD -->
+        <div class="progress-hud" id="progressHud">
+          <div class="prog-top">
+            <span class="prog-msg" id="progMsg">Starting...</span>
+            <span class="prog-stat" id="progStat">0% · 0.0s</span>
+          </div>
+          <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
+        </div>
+      </div>
+
+      <!-- Stage Action Bar -->
+      <div class="stage-bar">
+        <div class="meta-pills" id="metaPills">
+          <span class="meta-pill">No image selected</span>
+        </div>
+        <div class="stage-actions">
+          <button class="icon-btn" id="btnCompare" onclick="toggleCompare()" disabled title="Toggle Before/After split (Space) · Hold B to peek original">
+            Compare <kbd>Space</kbd>
+          </button>
+          <button class="icon-btn" id="btnSendEdit" onclick="sendCurrentToEdit()" disabled title="Use current output as Edit reference (S)">
+            Send to Edit <kbd>S</kbd>
+          </button>
+          <button class="icon-btn" id="btnReuse" onclick="reuseCurrentParams()" disabled title="Load prompt/seed/size from this image (U)">
+            Reuse <kbd>U</kbd>
+          </button>
+          <button class="icon-btn" id="btnCopySeed" onclick="copyCurrentSeed()" disabled title="Copy seed (C)">
+            Seed <kbd>C</kbd>
+          </button>
+          <button class="icon-btn" id="btnDownload" onclick="downloadCurrent()" disabled title="Download PNG (D)">
+            Save <kbd>D</kbd>
+          </button>
+          <button class="icon-btn danger" id="btnDelete" onclick="deleteCurrent()" disabled title="Delete image (Del)">
+            ✕
+          </button>
+        </div>
+      </div>
+
+      <!-- Filmstrip History -->
+      <div class="gallery-bar" id="galleryBar">
+        <span class="gal-empty">Generated &amp; edited images will appear here (use ← / → to browse)</span>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- Keyboard Shortcuts Cheatsheet Modal -->
+<div class="modal-backdrop" id="kbModal" onclick="if(event.target===this)toggleKeybindModal(false)">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>Keyboard Shortcuts</h3>
+      <button class="icon-btn" onclick="toggleKeybindModal(false)">Close <kbd>Esc</kbd></button>
+    </div>
+    <div class="kb-grid">
+      <div class="kb-row"><span>Run Generate / Edit</span><div class="kb-keys"><kbd>Ctrl</kbd><kbd>Enter</kbd></div></div>
+      <div class="kb-row"><span>Focus Prompt</span><div class="kb-keys"><kbd>/</kbd></div></div>
+      <div class="kb-row"><span>Generate Mode</span><div class="kb-keys"><kbd>G</kbd> or <kbd>Alt</kbd><kbd>G</kbd></div></div>
+      <div class="kb-row"><span>Edit Mode</span><div class="kb-keys"><kbd>E</kbd> or <kbd>Alt</kbd><kbd>E</kbd></div></div>
+      <div class="kb-row"><span>Paste Reference Image</span><div class="kb-keys"><kbd>Ctrl</kbd><kbd>V</kbd></div></div>
+      <div class="kb-row"><span>Add Reference Image(s)</span><div class="kb-keys"><kbd>O</kbd></div></div>
+      <div class="kb-row"><span>Send Output to Edit</span><div class="kb-keys"><kbd>S</kbd></div></div>
+      <div class="kb-row"><span>Toggle Before / After Split</span><div class="kb-keys"><kbd>Space</kbd></div></div>
+      <div class="kb-row"><span>Hold to Peek Original</span><div class="kb-keys"><kbd>B</kbd></div></div>
+      <div class="kb-row"><span>Aspect Presets (Auto..3:2)</span><div class="kb-keys"><kbd>1</kbd>–<kbd>6</kbd></div></div>
+      <div class="kb-row"><span>Randomize Seed</span><div class="kb-keys"><kbd>R</kbd></div></div>
+      <div class="kb-row"><span>Lock / Unlock Seed</span><div class="kb-keys"><kbd>L</kbd></div></div>
+      <div class="kb-row"><span>Insert / Format VGL JSON</span><div class="kb-keys"><kbd>J</kbd></div></div>
+      <div class="kb-row"><span>Toggle LoRA Multi-Select</span><div class="kb-keys"><kbd>A</kbd></div></div>
+      <div class="kb-row"><span>Download Output PNG</span><div class="kb-keys"><kbd>D</kbd></div></div>
+      <div class="kb-row"><span>Copy Seed / Reuse Params</span><div class="kb-keys"><kbd>C</kbd> / <kbd>U</kbd></div></div>
+      <div class="kb-row"><span>Browse Gallery History</span><div class="kb-keys"><kbd>←</kbd> <kbd>→</kbd></div></div>
+      <div class="kb-row"><span>Zoom In / Out / Fit</span><div class="kb-keys"><kbd>+</kbd> <kbd>-</kbd> <kbd>F</kbd></div></div>
+      <div class="kb-row"><span>Cancel Run / Blur / Close</span><div class="kb-keys"><kbd>Esc</kbd></div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const state = {
+  mode: 'generate',
+  busy: false,
+  seedLocked: false,
+  refs: [], // [{ dataUrl, name }]
+  availableLoras: [], // [{ filename, name, size_mb, rank, pairs, matched_pairs, compatible }]
+  selectedLoras: [],  // [{ filename, strength }]
+  loraMenuOpen: false,
+  loraDir: '',
+  gallery: [],
+  activeIndex: -1,
+  compareOn: false,
+  comparePos: 0.5,
+  peekingOriginal: false,
+  zoom: 1.0,
+  runStartMs: 0,
+  timerHandle: null,
+  lastFrac: 0,
+  serverInfo: null,
+};
+
+const $ = id => document.getElementById(id);
+
+function showToast(msg, isErr = false) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function setMode(mode) {
+  state.mode = mode;
+  $('tabGen').classList.toggle('active', mode === 'generate');
+  $('tabEdit').classList.toggle('active', mode === 'edit');
+  $('refSection').style.display = mode === 'edit' ? 'flex' : 'none';
+  $('promptLabel').textContent = mode === 'edit' ? 'Edit Instruction (or VGL JSON)' : 'Prompt (or VGL JSON)';
+  $('promptInput').placeholder = mode === 'edit'
+    ? 'Describe what to change (e.g. "Turn the coat into black leather" or reference <image_1>, <image_2>)...'
+    : 'Describe the scene or enter a Fibo 2.0 structured JSON caption...';
+  $('runBtnLabel').textContent = mode === 'edit' ? 'Run Edit' : 'Generate';
+  // Default to Auto trained size when switching to Edit if currently at default 1024x1024
+  if (mode === 'edit' && $('widthInput').value === '1024' && $('heightInput').value === '1024') {
+    applyAspect(0, 0, document.querySelector('.aspect-btn[data-key="1"]'));
+  } else if (mode === 'generate' && $('widthInput').value === '0' && $('heightInput').value === '0') {
+    applyAspect(1024, 1024, document.querySelector('.aspect-btn[data-key="2"]'));
+  }
+}
+
+function applyAspect(w, h, btn) {
+  $('widthInput').value = w;
+  $('heightInput').value = h;
+  document.querySelectorAll('.aspect-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  updateResReadout();
+}
+
+function syncCustomRes() {
+  const w = parseInt($('widthInput').value || '0', 10);
+  const h = parseInt($('heightInput').value || '0', 10);
+  document.querySelectorAll('.aspect-btn').forEach(b => {
+    b.classList.toggle('active', parseInt(b.dataset.w, 10) === w && parseInt(b.dataset.h, 10) === h);
+  });
+  updateResReadout();
+}
+
+function updateResReadout() {
+  const w = parseInt($('widthInput').value || '0', 10);
+  const h = parseInt($('heightInput').value || '0', 10);
+  $('resReadout').textContent = (w === 0 && h === 0)
+    ? (state.mode === 'edit' ? 'Auto (~1MP trained)' : '1024×1024')
+    : `${w}×${h}`;
+}
+
+function updateSeedUI() {
+  $('seedLockBtn').classList.toggle('active', state.seedLocked);
+  $('seedLockIcon').textContent = state.seedLocked ? '🔒' : '🔓';
+  const val = $('seedInput').value.trim();
+  $('seedModeLabel').textContent = (state.seedLocked && val) ? `locked: ${val}` : (val ? `fixed: ${val}` : 'random');
+}
+function onSeedTyped() {
+  const val = $('seedInput').value.trim();
+  state.seedLocked = val.length > 0;
+  updateSeedUI();
+}
+function toggleSeedLock() {
+  if (!state.seedLocked && !$('seedInput').value.trim()) {
+    const cur = getActiveItem();
+    $('seedInput').value = cur ? cur.seed : String(Math.floor(Math.random() * 4294967295));
+  }
+  state.seedLocked = !state.seedLocked;
+  if (!state.seedLocked) $('seedInput').value = '';
+  updateSeedUI();
+  showToast(state.seedLocked ? `Seed locked (${$('seedInput').value})` : 'Seed unlocked (random)');
+}
+function randomizeSeed() {
+  const s = String(Math.floor(Math.random() * 4294967295));
+  $('seedInput').value = s;
+  state.seedLocked = true;
+  updateSeedUI();
+  showToast(`Seed rolled: ${s}`);
+}
+
+function focusPrompt() {
+  const el = $('promptInput');
+  el.focus();
+  el.setSelectionRange(el.value.length, el.value.length);
+}
+
+function insertJsonTemplate() {
+  const el = $('promptInput');
+  const cur = el.value.trim();
+  if (cur.startsWith('{')) {
+    try {
+      el.value = JSON.stringify(JSON.parse(cur), null, 2);
+      el.classList.add('json-mode');
+      showToast('Formatted VGL JSON');
+      return;
+    } catch (e) {
+      showToast('Invalid JSON: ' + e.message, true);
+      return;
+    }
+  }
+  const tpl = state.mode === 'edit'
+    ? {
+        edit_instruction: cur || 'Describe the exact edit here',
+        short_description: '',
+        lighting: { conditions: '', shadows: '' },
+        style_medium: 'photograph'
+      }
+    : {
+        short_description: cur || 'Describe the subject and scene in detail',
+        background_setting: '',
+        lighting: { conditions: 'natural daylight', direction: '', shadows: '' },
+        photographic_characteristics: { camera_angle: 'eye-level', lens_focal_length: '50mm', depth_of_field: 'shallow' },
+        style_medium: 'photograph'
+      };
+  el.value = JSON.stringify(tpl, null, 2);
+  el.classList.add('json-mode');
+  el.focus();
+  showToast('Inserted Fibo 2.0 VGL JSON template');
+}
+
+$('promptInput').addEventListener('input', () => {
+  $('promptInput').classList.toggle('json-mode', $('promptInput').value.trim().startsWith('{'));
+});
+
+/* Reference Image Handling */
+function openFilePicker() {
+  $('fileInput').click();
+}
+$('fileInput').addEventListener('change', e => {
+  addImageFiles(Array.from(e.target.files || []));
+  e.target.value = '';
+});
+
+function addImageFiles(files) {
+  const imgs = files.filter(f => f && f.type && f.type.startsWith('image/'));
+  if (!imgs.length) return;
+  if (state.mode !== 'edit') setMode('edit');
+  for (const file of imgs) {
+    if (state.refs.length >= 16) { showToast('Max 16 reference images', true); break; }
+    const reader = new FileReader();
+    reader.onload = ev => {
+      state.refs.push({ dataUrl: ev.target.result, name: file.name || 'pasted.png' });
+      renderRefs();
+    };
+    reader.readAsDataURL(file);
+  }
+}
+
+function addRefDataUrl(dataUrl, name = 'reference.png') {
+  if (state.mode !== 'edit') setMode('edit');
+  if (state.refs.length >= 16) { showToast('Max 16 reference images', true); return; }
+  state.refs.push({ dataUrl, name });
+  renderRefs();
+}
+
+function removeRef(idx) {
+  state.refs.splice(idx, 1);
+  renderRefs();
+}
+function clearRefs() {
+  state.refs = [];
+  renderRefs();
+}
+function insertImageTag(idx) {
+  const tag = `<image_${idx + 1}>`;
+  const el = $('promptInput');
+  const start = el.selectionStart ?? el.value.length;
+  const end = el.selectionEnd ?? el.value.length;
+  el.value = el.value.slice(0, start) + tag + el.value.slice(end);
+  el.focus();
+  el.setSelectionRange(start + tag.length, start + tag.length);
+}
+
+function renderRefs() {
+  $('refCount').textContent = state.refs.length;
+  $('refEmpty').style.display = state.refs.length === 0 ? 'flex' : 'none';
+  const grid = $('refGrid');
+  grid.style.display = state.refs.length === 0 ? 'none' : 'grid';
+  grid.innerHTML = '';
+  state.refs.forEach((r, idx) => {
+    const card = document.createElement('div');
+    card.className = 'ref-card';
+    card.innerHTML = `
+      <img src="${r.dataUrl}" alt="ref ${idx + 1}">
+      <button class="ref-tag" title="Click to insert <image_${idx + 1}> into prompt">&lt;image_${idx + 1}&gt;</button>
+      <button class="ref-del" title="Remove">×</button>
+    `;
+    card.querySelector('.ref-tag').onclick = () => insertImageTag(idx);
+    card.querySelector('.ref-del').onclick = () => removeRef(idx);
+    grid.appendChild(card);
+  });
+  if (state.refs.length > 0 && state.refs.length < 16) {
+    const add = document.createElement('button');
+    add.className = 'ref-add-tile';
+    add.innerHTML = '<span style="font-size:18px;line-height:1;">+</span><span>Add</span>';
+    add.onclick = openFilePicker;
+    grid.appendChild(add);
+  }
+}
+
+/* Drag & Drop + Clipboard Paste */
+['refDropzone', 'stageWrap'].forEach(id => {
+  const el = $(id);
+  el.addEventListener('dragover', e => { e.preventDefault(); el.classList.add('dragover'); });
+  el.addEventListener('dragleave', () => el.classList.remove('dragover'));
+  el.addEventListener('drop', e => {
+    e.preventDefault(); el.classList.remove('dragover');
+    if (e.dataTransfer && e.dataTransfer.files) addImageFiles(Array.from(e.dataTransfer.files));
+  });
+});
+
+window.addEventListener('paste', e => {
+  const items = e.clipboardData && e.clipboardData.items;
+  if (!items) return;
+  const files = [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith('image/')) {
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (files.length) {
+    e.preventDefault();
+    addImageFiles(files);
+    showToast(`Pasted ${files.length} reference image(s)`);
+  }
+});
+
+/* Gallery & Viewer */
+function getActiveItem() {
+  if (state.activeIndex < 0 || state.activeIndex >= state.gallery.length) return null;
+  return state.gallery[state.activeIndex];
+}
+
+function renderGallery() {
+  const bar = $('galleryBar');
+  if (!state.gallery.length) {
+    bar.innerHTML = '<span class="gal-empty">Generated &amp; edited images will appear here (use ← / → to browse)</span>';
+    return;
+  }
+  bar.innerHTML = '';
+  state.gallery.forEach((item, idx) => {
+    const el = document.createElement('div');
+    el.className = 'gal-item' + (idx === state.activeIndex ? ' active' : '');
+    el.title = `${item.width}×${item.height} · seed ${item.seed}\n${item.prompt}`;
+    el.innerHTML = `<img src="${item.url}" loading="lazy"><span class="gal-badge ${item.mode === 'edit' ? 'edit' : ''}">${item.mode === 'edit' ? 'EDIT' : 'GEN'}</span>`;
+    el.onclick = () => selectGallery(idx);
+    bar.appendChild(el);
+  });
+}
+
+function selectGallery(idx) {
+  if (idx < 0 || idx >= state.gallery.length) {
+    state.activeIndex = -1;
+    $('stageEmpty').style.display = 'flex';
+    $('viewer').classList.remove('show');
+    $('metaPills').innerHTML = '<span class="meta-pill">No image selected</span>';
+    ['btnCompare','btnSendEdit','btnReuse','btnCopySeed','btnDownload','btnDelete'].forEach(id => $(id).disabled = true);
+    renderGallery();
+    return;
+  }
+  state.activeIndex = idx;
+  const item = state.gallery[idx];
+  $('stageEmpty').style.display = 'none';
+  $('viewer').classList.add('show');
+  $('mainImg').src = item.url;
+  state.zoom = 1.0;
+  applyZoom();
+
+  const hasRef = Boolean(item.ref_url);
+  if (hasRef) {
+    $('compareImg').src = item.ref_url;
+  } else {
+    state.compareOn = false;
+  }
+  $('btnCompare').disabled = !hasRef;
+  ['btnSendEdit','btnReuse','btnCopySeed','btnDownload','btnDelete'].forEach(id => $(id).disabled = false);
+  updateCompareVisuals();
+
+  const timingStr = item.total_s ? `${item.total_s}s (TE ${item.te_s}s · DiT ${item.denoise_s}s)` : '';
+  const loraPills = (item.loras || []).map(l =>
+    `<span class="meta-pill accent">LoRA: ${l.filename.replace(/\.safetensors$/i, '')} @ ${l.strength}</span>`
+  ).join('');
+  $('metaPills').innerHTML = `
+    <span class="meta-pill accent">${item.mode === 'edit' ? 'EDIT' : 'GEN'}</span>
+    <span class="meta-pill">${item.width}×${item.height}</span>
+    <span class="meta-pill">${item.steps} steps · CFG ${item.cfg}</span>
+    <span class="meta-pill">seed ${item.seed}</span>
+    ${loraPills}
+    ${timingStr ? `<span class="meta-pill">${timingStr}</span>` : ''}
+  `;
+  renderGallery();
+  const activeEl = $('galleryBar').children[idx];
+  if (activeEl) activeEl.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+}
+
+function toggleCompare() {
+  const item = getActiveItem();
+  if (!item || !item.ref_url) return;
+  state.compareOn = !state.compareOn;
+  updateCompareVisuals();
+}
+
+function updateCompareVisuals() {
+  const item = getActiveItem();
+  const canCompare = Boolean(item && item.ref_url);
+  const showSplit = canCompare && (state.compareOn || state.peekingOriginal);
+  const pos = state.peekingOriginal ? 1.0 : state.comparePos;
+  $('btnCompare').classList.toggle('active', state.compareOn && canCompare);
+  $('compareOverlay').classList.toggle('show', showSplit);
+  $('compareLine').classList.toggle('show', canCompare && state.compareOn && !state.peekingOriginal);
+  $('badgeBefore').classList.toggle('show', showSplit);
+  $('badgeAfter').classList.toggle('show', canCompare && state.compareOn && !state.peekingOriginal);
+  if (showSplit) {
+    const pct = Math.max(0, Math.min(100, pos * 100));
+    $('compareOverlay').style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+    $('compareLine').style.left = pct + '%';
+  }
+}
+
+/* Split Slider Dragging */
+let draggingSplit = false;
+function updateSplitFromClientX(clientX) {
+  const rect = $('viewerBox').getBoundingClientRect();
+  if (rect.width <= 0) return;
+  state.comparePos = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  updateCompareVisuals();
+}
+$('compareLine').addEventListener('pointerdown', e => {
+  draggingSplit = true;
+  e.preventDefault();
+});
+$('viewerBox').addEventListener('pointerdown', e => {
+  if (!state.compareOn) return;
+  draggingSplit = true;
+  updateSplitFromClientX(e.clientX);
+});
+window.addEventListener('pointermove', e => {
+  if (draggingSplit) updateSplitFromClientX(e.clientX);
+});
+window.addEventListener('pointerup', () => { draggingSplit = false; });
+
+function applyZoom() {
+  $('viewer').style.transform = `scale(${state.zoom.toFixed(2)})`;
+}
+
+async function sendCurrentToEdit() {
+  const item = getActiveItem();
+  if (!item) return;
+  try {
+    const resp = await fetch(item.url);
+    const blob = await resp.blob();
+    const reader = new FileReader();
+    reader.onload = ev => {
+      state.refs = [{ dataUrl: ev.target.result, name: item.filename }];
+      setMode('edit');
+      renderRefs();
+      focusPrompt();
+      showToast('Loaded output into Edit mode as <image_1>');
+    };
+    reader.readAsDataURL(blob);
+  } catch (e) {
+    showToast('Failed to send image to Edit', true);
+  }
+}
+
+function reuseCurrentParams() {
+  const item = getActiveItem();
+  if (!item) return;
+  $('promptInput').value = item.prompt || '';
+  $('promptInput').classList.toggle('json-mode', $('promptInput').value.trim().startsWith('{'));
+  $('negInput').value = item.negative_prompt || '';
+  $('widthInput').value = item.width;
+  $('heightInput').value = item.height;
+  $('stepsInput').value = item.steps;
+  $('cfgInput').value = item.cfg;
+  if (item.shift) $('shiftInput').value = item.shift;
+  if (typeof item.kv_cache === 'boolean') $('kvCacheInput').checked = item.kv_cache;
+  $('seedInput').value = item.seed;
+  state.seedLocked = true;
+  state.selectedLoras = (item.loras || []).map(l => ({ filename: l.filename, strength: Number(l.strength ?? 1.0) }));
+  renderLoraUI();
+  syncCustomRes();
+  updateSeedUI();
+  showToast('Restored parameters from selected image');
+}
+
+/* Multi-Select LoRA Picker Logic */
+async function refreshLoras(notify = false) {
+  try {
+    const resp = await fetch('/api/loras');
+    const data = await resp.json();
+    state.availableLoras = data.items || [];
+    state.loraDir = data.lora_dir || 'loras/';
+    $('loraDirFoot').textContent = state.loraDir;
+    renderLoraUI();
+    if (notify) showToast(`Found ${state.availableLoras.length} LoRA(s) in loras/`);
+  } catch (e) {
+    if (notify) showToast('Failed to scan loras folder', true);
+  }
+}
+
+function toggleLoraMenu(force) {
+  const next = force !== undefined ? force : !state.loraMenuOpen;
+  state.loraMenuOpen = next;
+  $('loraMenu').classList.toggle('open', next);
+  $('loraTrigger').classList.toggle('open', next);
+  if (next) {
+    renderLoraMenu();
+    setTimeout(() => $('loraSearch').focus(), 20);
+  }
+}
+
+function isLoraSelected(filename) {
+  return state.selectedLoras.some(l => l.filename === filename);
+}
+
+function toggleLoraSelection(filename) {
+  const idx = state.selectedLoras.findIndex(l => l.filename === filename);
+  if (idx >= 0) {
+    state.selectedLoras.splice(idx, 1);
+  } else {
+    state.selectedLoras.push({ filename, strength: 1.0 });
+  }
+  renderLoraUI();
+}
+
+function setLoraStrength(filename, val) {
+  const item = state.selectedLoras.find(l => l.filename === filename);
+  if (!item) return;
+  const num = parseFloat(val);
+  if (!Number.isNaN(num)) item.strength = Math.max(-3.0, Math.min(3.0, num));
+  updateLoraTriggerText();
+}
+
+function clearLoras() {
+  state.selectedLoras = [];
+  renderLoraUI();
+}
+
+function updateLoraTriggerText() {
+  const n = state.selectedLoras.length;
+  $('loraSelCount').textContent = n;
+  const txt = $('loraTriggerText');
+  if (n === 0) {
+    txt.textContent = state.availableLoras.length
+      ? `Select LoRAs (${state.availableLoras.length} available)...`
+      : 'No .safetensors in loras/';
+    txt.classList.remove('has-items');
+  } else if (n === 1) {
+    const s = state.selectedLoras[0];
+    txt.textContent = `${s.filename.replace(/\.safetensors$/i, '')} (${s.strength.toFixed(2)})`;
+    txt.classList.add('has-items');
+  } else {
+    txt.textContent = `${n} LoRAs active: ` + state.selectedLoras.map(s => s.filename.replace(/\.safetensors$/i, '')).join(', ');
+    txt.classList.add('has-items');
+  }
+}
+
+function renderLoraMenu() {
+  const list = $('loraList');
+  const q = ($('loraSearch').value || '').trim().toLowerCase();
+  const filtered = state.availableLoras.filter(l => !q || l.filename.toLowerCase().includes(q));
+  if (!filtered.length) {
+    list.innerHTML = `<div style="padding:10px;text-align:center;color:var(--dim);font-size:11.5px;">${
+      state.availableLoras.length ? 'No matching LoRAs' : 'Drop Fibo 2.0 .safetensors LoRAs into loras/ and click Refresh'
+    }</div>`;
+    return;
+  }
+  list.innerHTML = '';
+  for (const l of filtered) {
+    const sel = isLoraSelected(l.filename);
+    const row = document.createElement('label');
+    row.className = 'lora-option' + (sel ? ' selected' : '') + (l.compatible ? '' : ' incompat');
+    const metaText = l.compatible
+      ? `rank ${l.rank} · ${l.matched_pairs} layers · ${l.size_mb} MB`
+      : `incompatible (${l.pairs} pairs, 0 Fibo2 matches) · ${l.size_mb} MB`;
+    row.innerHTML = `
+      <input type="checkbox" ${sel ? 'checked' : ''} ${l.compatible ? '' : 'disabled'}>
+      <div class="lora-opt-info">
+        <div class="lora-opt-name" title="${l.filename}">${l.name}</div>
+        <div class="lora-opt-meta">${metaText}</div>
+      </div>
+    `;
+    const cb = row.querySelector('input');
+    cb.onchange = () => toggleLoraSelection(l.filename);
+    list.appendChild(row);
+  }
+}
+
+function renderLoraActiveList() {
+  const box = $('loraActiveList');
+  box.innerHTML = '';
+  for (const s of state.selectedLoras) {
+    const chip = document.createElement('div');
+    chip.className = 'lora-chip';
+    const stem = s.filename.replace(/\.safetensors$/i, '');
+    chip.innerHTML = `
+      <div class="lora-chip-top">
+        <span class="lora-chip-name" title="${s.filename}">${stem}</span>
+        <button type="button" class="lora-chip-rm" title="Remove LoRA">×</button>
+      </div>
+      <div class="lora-chip-ctrl">
+        <input type="range" min="-2" max="2" step="0.05" value="${s.strength}">
+        <input type="number" min="-3" max="3" step="0.05" value="${s.strength.toFixed(2)}">
+      </div>
+    `;
+    const rng = chip.querySelector('input[type="range"]');
+    const num = chip.querySelector('input[type="number"]');
+    rng.oninput = () => { num.value = parseFloat(rng.value).toFixed(2); setLoraStrength(s.filename, rng.value); };
+    num.oninput = () => { rng.value = num.value; setLoraStrength(s.filename, num.value); };
+    chip.querySelector('.lora-chip-rm').onclick = () => toggleLoraSelection(s.filename);
+    box.appendChild(chip);
+  }
+}
+
+function renderLoraUI() {
+  updateLoraTriggerText();
+  if (state.loraMenuOpen) renderLoraMenu();
+  renderLoraActiveList();
+}
+
+document.addEventListener('click', e => {
+  if (state.loraMenuOpen && !$('loraWrap').contains(e.target)) {
+    toggleLoraMenu(false);
+  }
+});
+
+function copyCurrentSeed() {
+  const item = getActiveItem();
+  if (!item) return;
+  navigator.clipboard?.writeText(String(item.seed)).catch(() => {});
+  $('seedInput').value = item.seed;
+  state.seedLocked = true;
+  updateSeedUI();
+  showToast(`Seed ${item.seed} copied & locked`);
+}
+
+function downloadCurrent() {
+  const item = getActiveItem();
+  if (!item) return;
+  const a = document.createElement('a');
+  a.href = item.url;
+  a.download = item.filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+async function deleteCurrent() {
+  const item = getActiveItem();
+  if (!item) return;
+  const resp = await fetch(`/api/image/${encodeURIComponent(item.filename)}`, { method: 'DELETE' });
+  if (resp.ok) {
+    const idx = state.activeIndex;
+    state.gallery.splice(idx, 1);
+    selectGallery(state.gallery.length ? Math.min(idx, state.gallery.length - 1) : -1);
+    showToast('Deleted image');
+  }
+}
+
+/* Generation & SSE */
+function setBusy(busy) {
+  state.busy = busy;
+  $('runBtn').disabled = busy;
+  $('cancelBtn').classList.toggle('show', busy);
+  $('progressHud').classList.toggle('show', busy);
+  $('hwPill').classList.toggle('busy', busy);
+  if (busy) {
+    state.runStartMs = Date.now();
+    state.lastFrac = 0.01;
+    clearInterval(state.timerHandle);
+    state.timerHandle = setInterval(updateElapsedStat, 250);
+  } else {
+    clearInterval(state.timerHandle);
+    state.timerHandle = null;
+  }
+}
+
+function updateElapsedStat() {
+  if (!state.busy) return;
+  const sec = (Date.now() - state.runStartMs) / 1000;
+  const pct = Math.round(state.lastFrac * 100);
+  $('progStat').textContent = `${pct}% · ${sec.toFixed(1)}s`;
+}
+
+async function startGenerate() {
+  if (state.busy) return;
+  const prompt = $('promptInput').value.trim();
+  if (!prompt) {
+    showToast('Enter a prompt first', true);
+    focusPrompt();
+    return;
+  }
+  if (state.mode === 'edit' && state.refs.length === 0) {
+    showToast('Add at least one reference image (drop, O, or Ctrl+V)', true);
+    return;
+  }
+
+  const seedStr = $('seedInput').value.trim();
+  const payload = {
+    prompt,
+    negative_prompt: $('negInput').value.trim(),
+    width: parseInt($('widthInput').value || '0', 10),
+    height: parseInt($('heightInput').value || '0', 10),
+    steps: parseInt($('stepsInput').value || '0', 10),
+    cfg: parseFloat($('cfgInput').value || '1.0'),
+    shift: parseFloat($('shiftInput').value || '1.15'),
+    scheduler: $('schedInput').value,
+    kv_cache: $('kvCacheInput').checked,
+    batch_size: parseInt($('batchInput').value || '1', 10),
+    random_seed: !(state.seedLocked && seedStr.length > 0),
+    seed: (state.seedLocked && seedStr.length > 0) ? seedStr : '0',
+    loras: state.selectedLoras.map(l => ({ filename: l.filename, strength: l.strength })),
+    images: state.mode === 'edit' ? state.refs.map(r => r.dataUrl) : [],
+  };
+
+  setBusy(true);
+  $('progMsg').textContent = 'Submitting job...';
+  $('progFill').style.width = '2%';
+
+  try {
+    const resp = await fetch('/api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setBusy(false);
+      showToast(data.error || 'Request failed', true);
+    }
+  } catch (e) {
+    setBusy(false);
+    showToast('Server connection error', true);
+  }
+}
+
+async function cancelGenerate() {
+  if (!state.busy) return;
+  $('progMsg').textContent = 'Cancelling after current block...';
+  await fetch('/api/cancel', { method: 'POST' }).catch(() => {});
+}
+
+function connectSSE() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('progress', e => {
+    const p = JSON.parse(e.data);
+    if (!state.busy) setBusy(true);
+    state.lastFrac = p.fraction || 0;
+    $('progMsg').textContent = p.message || p.stage;
+    $('progFill').style.width = `${Math.max(2, Math.round(state.lastFrac * 100))}%`;
+    updateElapsedStat();
+  });
+  es.addEventListener('complete', e => {
+    const d = JSON.parse(e.data);
+    setBusy(false);
+    const items = d.items || [];
+    for (let i = items.length - 1; i >= 0; i--) {
+      state.gallery.unshift(items[i]);
+    }
+    if (items.length > 0) {
+      selectGallery(0);
+      if (items[0].ref_url) {
+        state.compareOn = true;
+        state.comparePos = 0.5;
+        updateCompareVisuals();
+      }
+      showToast(`Done in ${items[0].total_s}s (${items[0].width}×${items[0].height})`);
+    }
+  });
+  es.addEventListener('cancelled', () => {
+    setBusy(false);
+    showToast('Generation cancelled');
+  });
+  es.addEventListener('error', e => {
+    if (e.data) {
+      const d = JSON.parse(e.data);
+      setBusy(false);
+      showToast(d.error || 'Generation failed', true);
+    }
+  });
+}
+
+function toggleKeybindModal(force) {
+  const el = $('kbModal');
+  const next = force !== undefined ? force : !el.classList.contains('show');
+  el.classList.toggle('show', next);
+}
+
+/* Global Accessible Keyboard Shortcuts */
+function isTypingElement(el) {
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || el.isContentEditable;
+}
+
+window.addEventListener('keydown', e => {
+  const typing = isTypingElement(document.activeElement);
+
+  // Always active: Ctrl/Cmd + Enter => Generate/Edit
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    startGenerate();
+    return;
+  }
+
+  // Always active: Alt+G / Alt+E mode switch
+  if (e.altKey && !e.ctrlKey && !e.metaKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'g') { e.preventDefault(); setMode('generate'); return; }
+    if (k === 'e') { e.preventDefault(); setMode('edit'); return; }
+  }
+
+  // Escape: close modal/dropdown, blur input, or cancel active run
+  if (e.key === 'Escape') {
+    if ($('kbModal').classList.contains('show')) { toggleKeybindModal(false); return; }
+    if (state.loraMenuOpen) { toggleLoraMenu(false); if (typing) document.activeElement.blur(); return; }
+    if (typing) { document.activeElement.blur(); return; }
+    if (state.busy) { cancelGenerate(); return; }
+    return;
+  }
+
+  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+
+  const k = e.key.toLowerCase();
+  if (e.key === '?') { e.preventDefault(); toggleKeybindModal(); }
+  else if (e.key === '/') { e.preventDefault(); focusPrompt(); }
+  else if (k === 'g') { e.preventDefault(); setMode('generate'); }
+  else if (k === 'e') { e.preventDefault(); setMode('edit'); }
+  else if (k === 'o') { e.preventDefault(); openFilePicker(); }
+  else if (k === 'r') { e.preventDefault(); randomizeSeed(); }
+  else if (k === 'l') { e.preventDefault(); toggleSeedLock(); }
+  else if (k === 'j') { e.preventDefault(); insertJsonTemplate(); }
+  else if (k === 'a') { e.preventDefault(); toggleLoraMenu(); }
+  else if (k === 's') { e.preventDefault(); sendCurrentToEdit(); }
+  else if (k === 'u') { e.preventDefault(); reuseCurrentParams(); }
+  else if (k === 'c') { e.preventDefault(); copyCurrentSeed(); }
+  else if (k === 'd') { e.preventDefault(); downloadCurrent(); }
+  else if (e.key === ' ') { e.preventDefault(); toggleCompare(); }
+  else if (k === 'b' && !e.repeat) {
+    const item = getActiveItem();
+    if (item && item.ref_url) { state.peekingOriginal = true; updateCompareVisuals(); }
+  }
+  else if (e.key >= '1' && e.key <= '6') {
+    const btn = document.querySelector(`.aspect-btn[data-key="${e.key}"]`);
+    if (btn) { e.preventDefault(); applyAspect(parseInt(btn.dataset.w, 10), parseInt(btn.dataset.h, 10), btn); }
+  }
+  else if (e.key === 'ArrowLeft' || e.key === '[') {
+    if (state.gallery.length) { e.preventDefault(); selectGallery(Math.max(0, state.activeIndex - 1)); }
+  }
+  else if (e.key === 'ArrowRight' || e.key === ']') {
+    if (state.gallery.length) { e.preventDefault(); selectGallery(Math.min(state.gallery.length - 1, state.activeIndex + 1)); }
+  }
+  else if (e.key === '+' || e.key === '=') {
+    e.preventDefault(); state.zoom = Math.min(3.0, state.zoom + 0.25); applyZoom();
+  }
+  else if (e.key === '-') {
+    e.preventDefault(); state.zoom = Math.max(0.5, state.zoom - 0.25); applyZoom();
+  }
+  else if (k === 'f' || e.key === '0') {
+    e.preventDefault(); state.zoom = 1.0; applyZoom();
+  }
+  else if (e.key === 'Delete') {
+    deleteCurrent();
+  }
+});
+
+window.addEventListener('keyup', e => {
+  if (e.key.toLowerCase() === 'b' && state.peekingOriginal) {
+    state.peekingOriginal = false;
+    updateCompareVisuals();
+  }
+});
+
+/* Initial Bootstrap */
+async function init() {
+  try {
+    const [infoRes, galRes, loraRes] = await Promise.all([
+      fetch('/api/info'),
+      fetch('/api/gallery'),
+      fetch('/api/loras')
+    ]);
+    const info = await infoRes.json();
+    state.serverInfo = info;
+    $('modelBadge').textContent = `${info.turbo ? 'Turbo' : 'Dev'} · ${info.dit_model.replace('.safetensors', '')}`;
+    const vramGb = info.vram_budget_mb ? ` · ${(info.vram_budget_mb / 1024).toFixed(1)} GB VRAM` : '';
+    $('hwText').textContent = `${info.gpu_name}${vramGb}`;
+    $('stepsInput').value = info.default_steps;
+    $('cfgInput').value = info.default_cfg;
+    if (info.busy) setBusy(true);
+
+    const loraData = await loraRes.json();
+    state.availableLoras = loraData.items || [];
+    state.loraDir = loraData.lora_dir || 'loras/';
+    $('loraDirFoot').textContent = state.loraDir;
+    renderLoraUI();
+
+    const gal = await galRes.json();
+    state.gallery = gal.items || [];
+    if (state.gallery.length > 0) selectGallery(0);
+    else renderGallery();
+  } catch (e) {
+    $('hwText').textContent = 'Offline';
+  }
+  updateSeedUI();
+  updateResReadout();
+  connectSSE();
+}
+init();
+</script>
+</body>
+</html>

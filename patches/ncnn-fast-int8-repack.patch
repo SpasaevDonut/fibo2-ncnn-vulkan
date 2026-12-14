@@ -1,0 +1,78 @@
+diff --git a/src/layer/vulkan/gemm_vulkan.cpp b/src/layer/vulkan/gemm_vulkan.cpp
+index a225d8a..933401d 100644
+--- a/src/layer/vulkan/gemm_vulkan.cpp
++++ b/src/layer/vulkan/gemm_vulkan.cpp
+@@ -1315,7 +1315,16 @@ int Gemm_vulkan::create_pipeline_int8(const Option& opt)
+             B_data_int8_packed.create(B_data_int8_packed_size, blocks_n, (size_t)4u, 4);
+             if (B_data_int8_packed.empty())
+                 return -100;
+-            B_data_int8_packed.fill(0);
++
++            const bool full_fast_16x32 = transB && (B_data.elemsize == (size_t)1u)
++                && (coopmat_N == 16) && (coopmat_K == 32)
++                && (constantN % (coopmat_N * UNROLL_SG_N * UNROLL_WG_N) == 0)
++                && (constantK % (coopmat_K * UNROLL_SG_K) == 0);
++            if (!full_fast_16x32)
++                B_data_int8_packed.fill(0);
++
++            const int dst_row_stride = coopmat_Nd4p * 4;
++            const int dst_pad_bytes = dst_row_stride - 16;
+ 
+             #pragma omp parallel for num_threads(opt.num_threads)
+             for (int bn = 0; bn < blocks_n; bn++)
+@@ -1329,20 +1338,52 @@ int Gemm_vulkan::create_pipeline_int8(const Option& opt)
+                         for (int zk = 0; zk < UNROLL_SG_K; zk++)
+                         {
+                             const int kt = kg * UNROLL_SG_K + zk;
++                            const int gki_base = kt * coopmat_K;
+                             for (int zn = 0; zn < UNROLL_SG_N; zn++)
+                             {
++                                const int gni_base = ((bn * UNROLL_WG_N + wn) * UNROLL_SG_N + zn) * coopmat_N;
++                                const int tile_off = ((kg * UNROLL_WG_N + wn) * (UNROLL_SG_K * UNROLL_SG_N * coopmat_K * coopmat_Nd4p)
++                                                      + (zk * UNROLL_SG_N + zn) * (coopmat_K * coopmat_Nd4p)) * 4;
++
++                                if (transB && B_data.elemsize == (size_t)1u && coopmat_N == 16 && coopmat_K == 32
++                                    && kt < kk && gni_base + 16 <= constantN && gki_base + 32 <= constantK)
++                                {
++                                    // L1-cached 16x32 transpose: 16 contiguous 32B loads instead of 512 stride-K cache misses!
++                                    signed char tile[16][32];
++                                    for (int j = 0; j < 16; j++)
++                                    {
++                                        memcpy(tile[j], B_data.row<const signed char>(gni_base + j) + gki_base, 32);
++                                    }
++                                    signed char* dst = p + tile_off;
++                                    for (int i = 0; i < 32; i++)
++                                    {
++                                        signed char* drow = dst + i * dst_row_stride;
++                                        drow[0]  = tile[0][i];  drow[1]  = tile[1][i];
++                                        drow[2]  = tile[2][i];  drow[3]  = tile[3][i];
++                                        drow[4]  = tile[4][i];  drow[5]  = tile[5][i];
++                                        drow[6]  = tile[6][i];  drow[7]  = tile[7][i];
++                                        drow[8]  = tile[8][i];  drow[9]  = tile[9][i];
++                                        drow[10] = tile[10][i]; drow[11] = tile[11][i];
++                                        drow[12] = tile[12][i]; drow[13] = tile[13][i];
++                                        drow[14] = tile[14][i]; drow[15] = tile[15][i];
++                                        if (dst_pad_bytes > 0)
++                                            memset(drow + 16, 0, (size_t)dst_pad_bytes);
++                                    }
++                                    continue;
++                                }
++
+                                 for (int i = 0; i < coopmat_K; i++)
+                                 {
+                                     for (int j4 = 0; j4 < coopmat_Nd4; j4++)
+                                     {
+                                         for (int r = 0; r < 4; r++)
+                                         {
+-                                            const int gni = ((bn * UNROLL_WG_N + wn) * UNROLL_SG_N + zn) * coopmat_N + j4 * 4 + r;
+-                                            const int gki = kt * coopmat_K + i;
++                                            const int gni = gni_base + j4 * 4 + r;
++                                            const int gki = gki_base + i;
+ 
+                                             if (kt < kk && gni < constantN && gki < constantK)
+                                             {
+-                                                const int offset = ((kg * UNROLL_WG_N + wn) * (UNROLL_SG_K * UNROLL_SG_N * coopmat_K * coopmat_Nd4p) + ((zk * UNROLL_SG_N + zn) * coopmat_K + i) * coopmat_Nd4p + j4) * 4 + r;
++                                                const int offset = tile_off + (i * coopmat_Nd4p + j4) * 4 + r;
+                                                 if (B_data.elemsize == (size_t)1u)
+                                                 {
+                                                     p[offset] = transB ? B_data.row<const signed char>(gni)[gki] : B_data.row<const signed char>(gki)[gni];
