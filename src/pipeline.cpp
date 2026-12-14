@@ -285,6 +285,7 @@ bool Fibo2Pipeline::generate(const GenerateParams& params,
             }
             kv_pos.clear();
             kv_neg.clear();
+            trim_host_memory();
             denoised_latents[b] = lat;
         }
         out.timings.denoise_ms = elapsed_ms(t_den0);

@@ -41,6 +41,9 @@ ncnn::Option make_ncnn_option(const RuntimeConfig& config, bool weights_in_host_
 // Return unused glibc malloc arena pages back to the OS.
 void trim_host_memory();
 
+// Query live available host RAM in MiB (MemAvailable on Linux; 0 if unavailable).
+double query_host_available_ram_mb();
+
 // Scoped per-stage Vulkan blob + staging allocators.
 // Declare BEFORE ncnn::Net so Net/Extractor destructors run first, ensuring all
 // device-local activation and staging slabs are freed immediately on stage exit

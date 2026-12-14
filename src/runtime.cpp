@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -189,6 +190,20 @@ void trim_host_memory() {
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif
+}
+
+double query_host_available_ram_mb() {
+#if defined(__linux__)
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    uint64_t val_kb = 0;
+    std::string unit;
+    while (f >> key >> val_kb >> unit) {
+        if (key == "MemAvailable:")
+            return (double)val_kb / 1024.0;
+    }
+#endif
+    return 0.0;
 }
 
 #if NCNN_VULKAN

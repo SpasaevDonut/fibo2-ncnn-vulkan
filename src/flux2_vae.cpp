@@ -386,13 +386,17 @@ bool flux2_vae_encode_batch(const std::string& vae_safetensors_path,
             }
             ncnn::Mat in_img = rgb_to_vae_input(imgs[i]);
             ncnn::Mat z;
-            ncnn::Extractor ex = net.create_extractor();
-            if (ex.input("in_img", in_img) != 0 || ex.extract("out_z", z) != 0 ||
-                z.dims != 3 || z.c != 32 || z.w != imgs[i].width / 8 || z.h != imgs[i].height / 8) {
-                if (error) *error = "FLUX.2 VAE encoder inference failed";
-                return false;
+            {
+                ncnn::Extractor ex = net.create_extractor();
+                if (ex.input("in_img", in_img) != 0 || ex.extract("out_z", z) != 0 ||
+                    z.dims != 3 || z.c != 32 || z.w != imgs[i].width / 8 || z.h != imgs[i].height / 8) {
+                    if (error) *error = "FLUX.2 VAE encoder inference failed";
+                    return false;
+                }
             }
             patchify_and_bn(z, bn_mean, bn_var, out_latents[i]);
+            if (imgs.size() > 1)
+                vk_allocs.clear();
         }
     }
 
@@ -472,6 +476,8 @@ bool flux2_vae_decode_batch(const std::string& vae_safetensors_path,
                 return false;
             }
             vae_output_to_rgb(img_f32, out_imgs[i]);
+            if (latents.size() > 1)
+                vk_allocs.clear();
         }
     }
 

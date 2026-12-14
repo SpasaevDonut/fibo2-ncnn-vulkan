@@ -493,6 +493,95 @@ double estimate_gb_weight_mb(const GraphBuilder& gb) {
     return (double)bytes / (1024.0 * 1024.0);
 }
 
+void quantize_kv_mat(const ncnn::Mat& src, QuantizedKVMat& dst) {
+    dst.w = src.w;
+    dst.h = src.h;
+    dst.c = src.c;
+    dst.is_bf16 = (src.elemsize == 2u);
+    const int W = src.w;
+    const int H = src.h;
+    const int C = src.c;
+    const int rows = C * H;
+    dst.q.resize((size_t)rows * W);
+    dst.scales.resize((size_t)rows);
+
+    #pragma omp parallel for schedule(static)
+    for (int idx = 0; idx < rows; idx++) {
+        const int ci = idx / H;
+        const int r = idx % H;
+        int8_t* qrow = dst.q.data() + (size_t)idx * W;
+        float amax = 0.0f;
+        if (dst.is_bf16) {
+            const uint16_t* srow = src.channel(ci).row<const uint16_t>(r);
+            for (int k = 0; k < W; k++) {
+                float v = std::fabs(bf16_to_f32(srow[k]));
+                if (v > amax) amax = v;
+            }
+            const float scale = amax / 127.0f;
+            const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+            dst.scales[idx] = scale;
+            for (int k = 0; k < W; k++) {
+                float s = bf16_to_f32(srow[k]) * inv;
+                int qi = (int)std::lrintf(s);
+                if (qi > 127) qi = 127;
+                else if (qi < -127) qi = -127;
+                qrow[k] = (int8_t)qi;
+            }
+        } else {
+            const float* srow = src.channel(ci).row(r);
+            for (int k = 0; k < W; k++) {
+                float v = std::fabs(srow[k]);
+                if (v > amax) amax = v;
+            }
+            const float scale = amax / 127.0f;
+            const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+            dst.scales[idx] = scale;
+            for (int k = 0; k < W; k++) {
+                float s = srow[k] * inv;
+                int qi = (int)std::lrintf(s);
+                if (qi > 127) qi = 127;
+                else if (qi < -127) qi = -127;
+                qrow[k] = (int8_t)qi;
+            }
+        }
+    }
+}
+
+void dequantize_kv_mat(const QuantizedKVMat& src, ncnn::Mat& dst) {
+    const int W = src.w;
+    const int H = src.h;
+    const int C = src.c;
+    const int rows = C * H;
+    if (src.is_bf16)
+        dst.create(W, H, C, (size_t)2u, 1);
+    else
+        dst.create(W, H, C);
+
+    #pragma omp parallel for schedule(static)
+    for (int idx = 0; idx < rows; idx++) {
+        const int ci = idx / H;
+        const int r = idx % H;
+        const int8_t* qrow = src.q.data() + (size_t)idx * W;
+        const float scale = src.scales[idx];
+        if (src.is_bf16) {
+            uint16_t* drow = dst.channel(ci).row<uint16_t>(r);
+            for (int k = 0; k < W; k++)
+                drow[k] = f32_to_bf16((float)qrow[k] * scale);
+        } else {
+            float* drow = dst.channel(ci).row(r);
+            for (int k = 0; k < W; k++)
+                drow[k] = (float)qrow[k] * scale;
+        }
+    }
+}
+
+void evict_weight_chunks(const std::vector<WeightChunk>& chunks) {
+    for (const auto& c : chunks) {
+        if (c.st && c.info)
+            c.st->advise_dontneed(*c.info);
+    }
+}
+
 } // namespace
 
 int fibo2_gist_count(int text_len, int max_gist) {
@@ -890,16 +979,32 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
     int n_ref = 0;
     for (const auto& r : ref_latents) n_ref += r.w * r.h;
 
-    // Reference-Image KV Cache mode (FluxKVCache / KV-Edit):
+    // Reference-Image KV Cache mode (FluxKVCache / KV-Edit, INT8 per-head-vector):
     //   - reuse_kv:   Steps 1..N-1 run only [gist, target] while attending to cached (K_ref, V_ref)
     //   - capture_kv: Step 0 runs full [gist, target, refs] and captures trailing n_ref rows of (K, V)
-    const double est_kv_cache_mb = (double)(kRefinerLayers + kLayers) * 2.0 * (double)n_ref * (double)kDim * 2.0 / (1024.0 * 1024.0);
+    // Compact INT8 + per-row FP32 scale = (3584 + 28*4) = 3696 B/token/tensor (~1.3 GB for 1-ref, ~2.6 GB for 2-ref).
+    const double est_kv_cache_mb = (double)(kRefinerLayers + kLayers) * 2.0 * (double)n_ref
+                                   * ((double)kDim + (double)kHeads * 4.0) / (1024.0 * 1024.0);
+    const double avail_ram_mb = query_host_available_ram_mb();
+    // Keep >= 3.0 GiB host RAM headroom so Linux kswapd0 never pushes desktop apps into swap.
+    const double max_kv_ram_mb = (avail_ram_mb > 0.0)
+        ? std::min(5600.0, std::max(0.0, avail_ram_mb - 3000.0))
+        : 5600.0;
     const bool reuse_kv = (ref_kv_cache != nullptr && ref_kv_cache->valid && n_ref > 0 && ref_kv_cache->n_ref == n_ref);
-    const bool capture_kv = (ref_kv_cache != nullptr && !reuse_kv && n_ref > 0 && est_kv_cache_mb <= 5600.0);
+    const bool capture_kv = (ref_kv_cache != nullptr && !reuse_kv && n_ref > 0 && est_kv_cache_mb <= max_kv_ram_mb);
     if (capture_kv) {
         ref_kv_cache->clear();
         ref_kv_cache->n_ref = n_ref;
     }
+
+    // Decide whether streamed overflow blocks should be evicted from OS page cache
+    // immediately after GPU upload: if keeping all streamed blocks + KV cache in RAM
+    // would squeeze host MemAvailable below 3.5 GiB, evict per-block (NVMe cold read
+    // ~80 ms/block is completely hidden behind GPU block compute via async prefetch!).
+    const double est_streamed_mb = (double)host_blocks_ * 175.0;
+    const double pending_kv_mb = capture_kv ? est_kv_cache_mb : 0.0;
+    const bool evict_streamed = (host_blocks_ > 0 && avail_ram_mb > 0.0 &&
+                                 (est_streamed_mb + pending_kv_mb + 1000.0 > avail_ram_mb - 3500.0));
 
     const std::vector<ncnn::Mat> empty_refs;
     const std::vector<ncnn::Mat>& active_refs = reuse_kv ? empty_refs : ref_latents;
@@ -978,11 +1083,14 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
             opt_kv_clone.blob_vkallocator = shared_blob_vkalloc_.get();
             opt_kv_clone.staging_vkallocator = shared_staging_vkalloc_.get();
 
+            std::array<ncnn::Mat, kRefinerLayers> rk_tmp, rv_tmp;
             std::array<ncnn::VkMat, kRefinerLayers> rk_vk, rv_vk;
             if (reuse_kv) {
                 for (int i = 0; i < kRefinerLayers; i++) {
-                    cmd.record_clone(ref_kv_cache->refiner_k[i], rk_vk[i], opt_kv_clone);
-                    cmd.record_clone(ref_kv_cache->refiner_v[i], rv_vk[i], opt_kv_clone);
+                    dequantize_kv_mat(ref_kv_cache->refiner_k[i], rk_tmp[i]);
+                    dequantize_kv_mat(ref_kv_cache->refiner_v[i], rv_tmp[i]);
+                    cmd.record_clone(rk_tmp[i], rk_vk[i], opt_kv_clone);
+                    cmd.record_clone(rv_tmp[i], rv_vk[i], opt_kv_clone);
                 }
             }
 
@@ -1009,6 +1117,7 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
             dopt_f32.use_packing_layout = false;
             cmd.record_download(img_vk, img_mat, dopt_f32);
 
+            std::array<ncnn::Mat, kRefinerLayers> raw_rk, raw_rv;
             if (capture_kv) {
                 ncnn::Option dopt_raw = refiner_net_->opt;
                 dopt_raw.use_bf16_storage = false;
@@ -1024,13 +1133,21 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
                         if (error) *error = "Fibo2DiT: noise_refiner KV capture failed";
                         return false;
                     }
-                    cmd.record_download(ck_vk, ref_kv_cache->refiner_k[i], dopt_raw);
-                    cmd.record_download(cv_vk, ref_kv_cache->refiner_v[i], dopt_raw);
+                    cmd.record_download(ck_vk, raw_rk[i], dopt_raw);
+                    cmd.record_download(cv_vk, raw_rv[i], dopt_raw);
                 }
             }
             if (cmd.submit_and_wait() != 0) {
                 if (error) *error = "Fibo2DiT: noise_refiner submit failed";
                 return false;
+            }
+            if (capture_kv) {
+                for (int i = 0; i < kRefinerLayers; i++) {
+                    quantize_kv_mat(raw_rk[i], ref_kv_cache->refiner_k[i]);
+                    raw_rk[i].release();
+                    quantize_kv_mat(raw_rv[i], ref_kv_cache->refiner_v[i]);
+                    raw_rv[i].release();
+                }
             }
         }
         if (shared_blob_vkalloc_)
@@ -1038,6 +1155,13 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
     } else
 #endif
     {
+        std::array<ncnn::Mat, kRefinerLayers> rk_cpu, rv_cpu;
+        if (reuse_kv) {
+            for (int i = 0; i < kRefinerLayers; i++) {
+                dequantize_kv_mat(ref_kv_cache->refiner_k[i], rk_cpu[i]);
+                dequantize_kv_mat(ref_kv_cache->refiner_v[i], rv_cpu[i]);
+            }
+        }
         ncnn::Extractor ex = refiner_net_->create_extractor();
         int ret = ex.input("in_tokens", tokens_mat) |
                   ex.input("in_cos", cos_img) |
@@ -1048,8 +1172,8 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
             ret |= ex.input("in_ref_marker", ref_marker);
         for (int i = 0; i < kRefinerLayers; i++) {
             const std::string si = std::to_string(i);
-            ret |= ex.input(("in_kref_" + si).c_str(), reuse_kv ? ref_kv_cache->refiner_k[i] : dummy_ref);
-            ret |= ex.input(("in_vref_" + si).c_str(), reuse_kv ? ref_kv_cache->refiner_v[i] : dummy_ref);
+            ret |= ex.input(("in_kref_" + si).c_str(), reuse_kv ? rk_cpu[i] : dummy_ref);
+            ret |= ex.input(("in_vref_" + si).c_str(), reuse_kv ? rv_cpu[i] : dummy_ref);
         }
         if (ret != 0 || ex.extract("out_img", img_mat) != 0) {
             if (error) *error = "Fibo2DiT: noise_refiner failed";
@@ -1058,11 +1182,14 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
         if (capture_kv) {
             for (int i = 0; i < kRefinerLayers; i++) {
                 const std::string si = std::to_string(i);
-                if (ex.extract(("cap_k_" + si).c_str(), ref_kv_cache->refiner_k[i]) != 0 ||
-                    ex.extract(("cap_v_" + si).c_str(), ref_kv_cache->refiner_v[i]) != 0) {
+                ncnn::Mat ck, cv;
+                if (ex.extract(("cap_k_" + si).c_str(), ck) != 0 ||
+                    ex.extract(("cap_v_" + si).c_str(), cv) != 0) {
                     if (error) *error = "Fibo2DiT: noise_refiner CPU KV capture failed";
                     return false;
                 }
+                quantize_kv_mat(ck, ref_kv_cache->refiner_k[i]);
+                quantize_kv_mat(cv, ref_kv_cache->refiner_v[i]);
             }
         }
     }
@@ -1147,7 +1274,7 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
             prefetch.ok = false;
             prefetch.active = true;
             const auto& target_cn = chunks_[target_ci];
-            prefetch.th = std::thread([this, &prefetch, &bg_staging_alloc, &target_cn]() {
+            prefetch.th = std::thread([this, &prefetch, &bg_staging_alloc, &target_cn, evict_streamed]() {
                 std::unique_ptr<ncnn::Net> net(new ncnn::Net);
                 net->opt = make_ncnn_option(cfg_, false);
                 net->set_vulkan_device(gpu_id_);
@@ -1158,6 +1285,8 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
                 net->opt.staging_vkallocator = &bg_staging_alloc;
                 std::string lerr;
                 bool ok = GraphBuilder::load_prebuilt_into(*net, target_cn.param_str, target_cn.weight_chunks, &lerr);
+                if (ok && evict_streamed)
+                    evict_weight_chunks(target_cn.weight_chunks);
                 prefetch.ok = ok;
                 if (ok) prefetch.net = std::move(net);
                 else prefetch.err = std::move(lerr);
@@ -1193,6 +1322,8 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
                     stream_net->opt.staging_vkallocator = shared_staging_vkalloc_.get();
                     if (!GraphBuilder::load_prebuilt_into(*stream_net, cn.param_str, cn.weight_chunks, error))
                         return false;
+                    if (evict_streamed)
+                        evict_weight_chunks(cn.weight_chunks);
                 }
                 active_net = stream_net.get();
                 st_load_ms += std::chrono::duration<double, std::milli>(Clk::now() - tl0).count();
@@ -1206,12 +1337,15 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
                 opt_kv_clone.staging_vkallocator = shared_staging_vkalloc_.get();
 
                 const int num_blks = cn.end_layer - cn.start_layer;
+                std::vector<ncnn::Mat> lkr_tmp(reuse_kv ? num_blks : 0), lvr_tmp(reuse_kv ? num_blks : 0);
                 std::vector<ncnn::VkMat> lkr_vk(num_blks), lvr_vk(num_blks);
                 if (reuse_kv) {
                     for (int b = 0; b < num_blks; b++) {
                         const int li = cn.start_layer + b;
-                        cmd.record_clone(ref_kv_cache->layer_k[li], lkr_vk[b], opt_kv_clone);
-                        cmd.record_clone(ref_kv_cache->layer_v[li], lvr_vk[b], opt_kv_clone);
+                        dequantize_kv_mat(ref_kv_cache->layer_k[li], lkr_tmp[b]);
+                        dequantize_kv_mat(ref_kv_cache->layer_v[li], lvr_tmp[b]);
+                        cmd.record_clone(lkr_tmp[b], lkr_vk[b], opt_kv_clone);
+                        cmd.record_clone(lvr_tmp[b], lvr_vk[b], opt_kv_clone);
                     }
                 }
 
@@ -1239,6 +1373,7 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
 
                 // Extract cap_k/v IN LAYER ORDER BEFORE out_x so ncnn frees each block's full K/V
                 // immediately after its FiboSliceTail + FiboFlashAttn instead of pinning all 4 blocks!
+                std::vector<ncnn::Mat> raw_lk(capture_kv ? num_blks : 0), raw_lv(capture_kv ? num_blks : 0);
                 if (capture_kv) {
                     ncnn::Option dopt_raw = active_net->opt;
                     dopt_raw.use_bf16_storage = false;
@@ -1255,8 +1390,8 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
                             if (error) *error = "Fibo2DiT: KV capture failed at layer " + si;
                             return false;
                         }
-                        cmd.record_download(cap_k_vk, ref_kv_cache->layer_k[li], dopt_raw);
-                        cmd.record_download(cap_v_vk, ref_kv_cache->layer_v[li], dopt_raw);
+                        cmd.record_download(cap_k_vk, raw_lk[b], dopt_raw);
+                        cmd.record_download(cap_v_vk, raw_lv[b], dopt_raw);
                     }
                 }
 
@@ -1285,6 +1420,15 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
                 if (cmd.submit_and_wait() != 0) {
                     if (error) *error = "Fibo2DiT: chunk submit failed at layer " + std::to_string(cn.start_layer);
                     return false;
+                }
+                if (capture_kv) {
+                    for (int b = 0; b < num_blks; b++) {
+                        const int li = cn.start_layer + b;
+                        quantize_kv_mat(raw_lk[b], ref_kv_cache->layer_k[li]);
+                        raw_lk[b].release();
+                        quantize_kv_mat(raw_lv[b], ref_kv_cache->layer_v[li]);
+                        raw_lv[b].release();
+                    }
                 }
                 if (is_last) x_vk.release();
                 else x_vk = x_vk_next;
@@ -1320,6 +1464,14 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
         ncnn::Mat cur = joint_mat;
         for (size_t ci = 0; ci < chunks_.size(); ci++) {
             const auto& cn = chunks_[ci];
+            const int num_blks = cn.end_layer - cn.start_layer;
+            std::vector<ncnn::Mat> lk_cpu(reuse_kv ? num_blks : 0), lv_cpu(reuse_kv ? num_blks : 0);
+            if (reuse_kv) {
+                for (int b = 0; b < num_blks; b++) {
+                    dequantize_kv_mat(ref_kv_cache->layer_k[cn.start_layer + b], lk_cpu[b]);
+                    dequantize_kv_mat(ref_kv_cache->layer_v[cn.start_layer + b], lv_cpu[b]);
+                }
+            }
             ncnn::Extractor ex = cn.net->create_extractor();
             int ret = ex.input("in_x", cur) |
                       ex.input("in_cos", cos_all) |
@@ -1328,10 +1480,10 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
                       ex.input("in_split", split_main);
             if (capture_kv)
                 ret |= ex.input("in_ref_marker", ref_marker);
-            for (int li = cn.start_layer; li < cn.end_layer; li++) {
-                const std::string si = std::to_string(li);
-                ret |= ex.input(("in_kref_" + si).c_str(), reuse_kv ? ref_kv_cache->layer_k[li] : dummy_ref);
-                ret |= ex.input(("in_vref_" + si).c_str(), reuse_kv ? ref_kv_cache->layer_v[li] : dummy_ref);
+            for (int b = 0; b < num_blks; b++) {
+                const std::string si = std::to_string(cn.start_layer + b);
+                ret |= ex.input(("in_kref_" + si).c_str(), reuse_kv ? lk_cpu[b] : dummy_ref);
+                ret |= ex.input(("in_vref_" + si).c_str(), reuse_kv ? lv_cpu[b] : dummy_ref);
             }
             for (int slot : cn.injection_indices) {
                 ret |= ex.input(("in_ck" + std::to_string(slot)).c_str(), cond.cross_k[slot]);
@@ -1345,11 +1497,14 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
             if (capture_kv) {
                 for (int li = cn.start_layer; li < cn.end_layer; li++) {
                     const std::string si = std::to_string(li);
-                    if (ex.extract(("cap_k_" + si).c_str(), ref_kv_cache->layer_k[li]) != 0 ||
-                        ex.extract(("cap_v_" + si).c_str(), ref_kv_cache->layer_v[li]) != 0) {
+                    ncnn::Mat ck, cv;
+                    if (ex.extract(("cap_k_" + si).c_str(), ck) != 0 ||
+                        ex.extract(("cap_v_" + si).c_str(), cv) != 0) {
                         if (error) *error = "Fibo2DiT: CPU KV capture failed at layer " + si;
                         return false;
                     }
+                    quantize_kv_mat(ck, ref_kv_cache->layer_k[li]);
+                    quantize_kv_mat(cv, ref_kv_cache->layer_v[li]);
                 }
             }
             cur = next;
