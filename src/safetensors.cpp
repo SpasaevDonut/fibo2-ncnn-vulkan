@@ -103,6 +103,9 @@ void SafetensorsFile::close() {
         base_ = nullptr;
     }
     if (fd_ >= 0) {
+        // Release clean file-backed pages from the OS page cache so huge
+        // checkpoints (4.6 GB TE + 8 GB DiT) do not push system RAM into swap.
+        posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
         ::close(fd_);
         fd_ = -1;
     }
@@ -242,18 +245,25 @@ bool SafetensorsFile::read_comfy_quant(const std::string& prefix, ComfyQuantInfo
 void SafetensorsFile::advise_dontneed(const TensorInfo& info) const {
     if (!base_ || info.nbytes < 65536) return;
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    uintptr_t start = (uintptr_t)(base_ + data_start_ + info.offset);
-    uintptr_t end = start + info.nbytes;
-    uintptr_t aligned_start = (start + page - 1) & ~(page - 1);
-    uintptr_t aligned_end = end & ~(page - 1);
+    const size_t file_start = data_start_ + info.offset;
+    const size_t file_end = file_start + info.nbytes;
+    const size_t aligned_start = (file_start + page - 1) & ~(page - 1);
+    const size_t aligned_end = file_end & ~(page - 1);
     if (aligned_end > aligned_start) {
-        madvise(reinterpret_cast<void*>(aligned_start), aligned_end - aligned_start, MADV_DONTNEED);
+        const size_t len = aligned_end - aligned_start;
+        // Order matters on Linux: unmap PTEs first (MADV_DONTNEED), then drop
+        // the now-unmapped clean pages from the kernel page cache (POSIX_FADV_DONTNEED).
+        madvise(base_ + aligned_start, len, MADV_DONTNEED);
+        if (fd_ >= 0)
+            posix_fadvise(fd_, (off_t)aligned_start, (off_t)len, POSIX_FADV_DONTNEED);
     }
 }
 
 void SafetensorsFile::advise_dontneed_all() const {
     if (!base_ || file_size_ == 0) return;
     madvise(base_, file_size_, MADV_DONTNEED);
+    if (fd_ >= 0)
+        posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
 }
 
 } // namespace fibo2

@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <vector>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace fibo2 {
 namespace fs = std::filesystem;
@@ -179,6 +182,12 @@ void ScopedVkAllocators::clear() {
 #if NCNN_VULKAN
     if (blob_) blob_->clear();
     if (staging_) staging_->clear();
+#endif
+}
+
+void trim_host_memory() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
 #endif
 }
 

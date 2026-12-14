@@ -145,6 +145,7 @@ bool Fibo2Pipeline::generate(const GenerateParams& params,
                                  nullptr, nullptr, error))
         return false;
     out.timings.text_encode_ms = elapsed_ms(t_te0);
+    trim_host_memory();
 
     // ------------------------------------------------------------------------
     // Stage 2: FLUX.2 VAE Reference Image Encoding (Edit mode only)
@@ -301,6 +302,7 @@ bool Fibo2Pipeline::generate(const GenerateParams& params,
         return false;
     out.timings.vae_decode_ms = elapsed_ms(t_vd0);
     out.timings.total_ms = elapsed_ms(t_total0);
+    trim_host_memory();
 
     emit_progress("done", "Complete", 1.0f, steps, steps);
     return true;

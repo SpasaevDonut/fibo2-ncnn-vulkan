@@ -526,6 +526,7 @@ void Fibo2DiT::unload() {
     loaded_ = false;
     vram_blocks_ = 0;
     host_blocks_ = 0;
+    trim_host_memory();
 }
 
 bool Fibo2DiT::precompute_conds(const std::string& dit_path,
@@ -1305,6 +1306,8 @@ bool Fibo2DiT::forward(const ncnn::Mat& latent,
             shared_blob_vkalloc_->clear();
         if (handoff_vkalloc_)
             handoff_vkalloc_->clear();
+        if (shared_staging_vkalloc_)
+            shared_staging_vkalloc_->clear();
         bg_staging_alloc.clear();
         if (std::getenv("FIBO2_PROFILE")) {
             fprintf(stderr, "\n  [step profile%s] res_run=%.2fs (%d blks) | stream_wait=%.2fs stream_run=%.2fs (%d blks)\n",

@@ -38,6 +38,9 @@ bool init_runtime_budget(RuntimeConfig& config);
 
 ncnn::Option make_ncnn_option(const RuntimeConfig& config, bool weights_in_host_memory, bool is_vae = false);
 
+// Return unused glibc malloc arena pages back to the OS.
+void trim_host_memory();
+
 // Scoped per-stage Vulkan blob + staging allocators.
 // Declare BEFORE ncnn::Net so Net/Extractor destructors run first, ensuring all
 // device-local activation and staging slabs are freed immediately on stage exit

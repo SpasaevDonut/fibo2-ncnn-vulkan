@@ -824,6 +824,16 @@ bool GraphBuilder::load_prebuilt_into(ncnn::Net& net, const std::string& param,
         if (error) *error = "ncnn::Net::load_model failed";
         return false;
     }
+    // On Vulkan, weights loaded via zero-copy reference() have now been copied into
+    // GPU VkWeightAllocator buffers. Evict resident chunks from process RSS and OS
+    // page cache so they do not bloat RAM / trigger swap (streamed chunks have
+    // dontneed_after == false so they stay warm in page cache across steps).
+    if (net.opt.use_vulkan_compute) {
+        for (const auto& c : chunks) {
+            if (c.dontneed_after && c.st && c.info)
+                c.st->advise_dontneed(*c.info);
+        }
+    }
     return true;
 }
 
