@@ -41,6 +41,32 @@ cmake --build build -j$(nproc)
 
 Исполняемый файл: `./build/fibo2-ncnn-vulkan`.
 
+## Веса (Download)
+
+Движок работает напрямую со всеми файлами из официального репозитория **[Comfy-Org/Fibo-2.0](https://huggingface.co/Comfy-Org/Fibo-2.0)** (`int8_convrot` рекомендуется для 8–12 GB GPU, `bf16` тоже поддерживается без конвертации):
+
+| Компонент | Файл (рекомендуемый INT8-ConvRot) | Альтернатива (BF16) | Папка |
+|---|---|---|---|
+| **DiT (Edit + T2I, 4 шага)** | [`fibo2_edit_turbo_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/Fibo-2.0/resolve/main/diffusion_models/fibo2_edit_turbo_int8_convrot.safetensors) *(8.4 GB)* | [`fibo2_edit_turbo_bf16.safetensors`](https://huggingface.co/Comfy-Org/Fibo-2.0/resolve/main/diffusion_models/fibo2_edit_turbo_bf16.safetensors) / `fibo2_dev_*` | `models/fibo2/diffusion_models/` |
+| **Text Encoder (Qwen3-VL-4B)** | [`qwen3vl_4b_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/Fibo-2.0/resolve/main/text_encoders/qwen3vl_4b_int8_convrot.safetensors) *(4.9 GB)* | [`qwen3vl_4b_bf16.safetensors`](https://huggingface.co/Comfy-Org/Fibo-2.0/resolve/main/text_encoders/qwen3vl_4b_bf16.safetensors) | `models/fibo2/text_encoders/` |
+| **VAE (FLUX.2)** | [`flux2-vae.safetensors`](https://huggingface.co/Comfy-Org/Fibo-2.0/resolve/main/vae/flux2-vae.safetensors) *(336 MB)* | — | `models/fibo2/vae/` |
+| **LoRA *(опционально, рекомендуется для Edit)*** | **[ForceEdit-Fibo-2.0-edit-turbo](https://huggingface.co/ming0531/ForceEdit-Fibo-2.0-edit-turbo)** ([`pytorch_lora_weights.safetensors`](https://huggingface.co/ming0531/ForceEdit-Fibo-2.0-edit-turbo/resolve/main/pytorch_lora_weights.safetensors), *52 MB*) — сохраняет цвета и консистентность при многошаговом редактировании | любые совместимые Fibo 2.0 LoRA (например [`fibo_2.0_turbo_lora`](https://huggingface.co/Comfy-Org/Fibo-2.0/tree/main/loras)) | `models/fibo2/loras/` |
+
+Быстрая загрузка минимального комплекта (`hf` / `huggingface-cli`):
+
+```bash
+huggingface-cli download Comfy-Org/Fibo-2.0 \
+  diffusion_models/fibo2_edit_turbo_int8_convrot.safetensors \
+  text_encoders/qwen3vl_4b_int8_convrot.safetensors \
+  vae/flux2-vae.safetensors \
+  --local-dir models/fibo2
+
+# Опционально: ForceEdit LoRA для чистого многошагового редактирования
+mkdir -p models/fibo2/loras
+curl -L https://huggingface.co/ming0531/ForceEdit-Fibo-2.0-edit-turbo/resolve/main/pytorch_lora_weights.safetensors \
+  -o models/fibo2/loras/fibo2_forceedit.safetensors
+```
+
 ## Использование (CLI)
 
 Пути к весам задаются одним из способов (в порядке приоритета):
